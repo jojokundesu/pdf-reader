@@ -36,6 +36,15 @@ Releases are published from the `main` branch. Each one is signed with a permane
 
 Older preview builds were signed with temporary debug keys. Android cannot update those in place: uninstall one of them once, install the release above, then restore your vault and re-import your PDFs. Do that only after exporting a backup. Details are in [docs/android-signing.md](docs/android-signing.md).
 
+## 1.8.1 · tap-to-import release
+
+Three reports from a phone, each reproduced in the branch before it was fixed:
+
+- **Add a book** — the Android bridge was returned through an `async` function, so the plugin object was adopted as a thenable and the tap died on `SourceFiles.then()`. Fixed at the wrapper; the picker opens, every selected file imports, and a refused or instantly-empty picker falls back to the file chooser.
+- **Notes & highlights** — on a phone the sidebar holding the paperclip button is hidden. There is now a paperclip in the reader bar and **Reader tools → Notes & highlights**; the panel opens in one tap and every entry carries its `PAGE n`.
+- **Thumbnail numbers** — the strip was 52 px and clipped the number row; it is 62 px now and no longer fades away when idle.
+- **Page turns** — the fold's release phase ran to its 626 ms cap on every turn; the next page is committed first and the release settles in ≤300 ms (37–54 ms measured).
+
 ## 1.8.0 · quiet-turning release
 
 Six audit findings, each verified in the code before it was touched:
