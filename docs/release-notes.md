@@ -2,7 +2,7 @@
 
 A private, offline reading room for Android and the browser. PDF pages retain their source rendering; supported ebooks, text and comic archives are converted locally into page-based reading copies.
 
-> **Review candidate only — 1.6.0 is not published as a stable release.** The 1.4.0 build on `main` stays the approved download until this candidate has been checked on a device and explicitly approved. The optional **FlipVault Preview** APK is a separate install with its own library and cannot update FlipVault Pro.
+> **1.6.0 is the current signed build**, published from `main` with the persistent signing key. It installs over 1.4.0 and keeps your books, reading positions, bookmarks and highlights. Device-level install and upgrade behaviour is not covered by automated tests, so try it on the phone before relying on it. The optional **FlipVault Preview** APK is a separate install with its own library and cannot update FlipVault Pro.
 
 ## What is new in 1.6.0
 
