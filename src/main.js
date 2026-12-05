@@ -442,13 +442,8 @@ async function offerRelink(b, error) {
 }
 
 async function openBook(b) {
-  if (state) await save();
-  renderToken++;
-  if (pdf) await pdf.destroy();
-  cache.clear();
-  thumbs.clear();
-  textCache.clear();
-  pageRenders.clear();
+  // Resolve the file before anything is torn down: a book whose file has moved
+  // must not leave the reader half-dismantled behind the relink dialog.
   let bytes;
   try {
     bytes = await sources.readBookBytes(b);
@@ -459,6 +454,13 @@ async function openBook(b) {
     }
     throw error;
   }
+  if (state) await save();
+  renderToken++;
+  if (pdf) await pdf.destroy();
+  cache.clear();
+  thumbs.clear();
+  textCache.clear();
+  pageRenders.clear();
   book = b;
   pdf = await pdfjs.getDocument({
     ...pdfOptions,
