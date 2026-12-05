@@ -136,16 +136,27 @@ export class PageCurl {
     };
     let vx = 0,
       vy = 0,
-      last = performance.now();
+      started = performance.now(),
+      last = started;
+    // A sheet of paper comes to rest in about a fifth of a second. The old
+    // stiffness (k = 150) spent a full second settling, which read as a laggy
+    // reader no matter how fast the page behind it had been rastered.
+    const stiffness = 1100,
+      damping = 2 * Math.sqrt(stiffness),
+      maxMs = 620;
     const step = (now) => {
       const dt = Math.min(0.032, (now - last) / 1000);
       last = now;
-      const k = 150,
-        d = 2 * Math.sqrt(k);
-      vx += (k * (dest.x - this.p.x) - d * vx) * dt;
-      vy += (k * (dest.y - this.p.y) - d * vy) * dt;
+      vx += (stiffness * (dest.x - this.p.x) - damping * vx) * dt;
+      vy += (stiffness * (dest.y - this.p.y) - damping * vy) * dt;
       this.p.x += vx * dt;
       this.p.y += vy * dt;
+      if (now - started > maxMs) {
+        // Never let a stalled frame leave the reader mid-fold.
+        this.cancel();
+        onfinish(complete);
+        return;
+      }
       this.draw();
       if (
         Math.hypot(dest.x - this.p.x, dest.y - this.p.y) < 0.8 &&

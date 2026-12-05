@@ -1,4 +1,5 @@
 import { Capacitor } from "@capacitor/core";
+import * as sources from "./sources";
 import { PageTurnAudio } from "./page-audio";
 import pageTurnSoundUrl from "./assets/page-turn.mp3?url";
 import { horizontalIntent, interiorFoldPoint, completeTurn } from "./gestures";
@@ -317,7 +318,7 @@ function scheduleSave(delay = null) {
   lastScheduledPage = page;
   saveTimer = setTimeout(() => save().catch(fail), Math.max(0, delay));
 }
-async function importPDF(file, { open = true } = {}) {
+async function importPDF(file, { open = true, picked = null } = {}) {
   $("#loading").hidden = false;
   $("#loading span:last-child").textContent =
     `Reading ${file.name} on this device…`;
@@ -338,6 +339,12 @@ async function importPDF(file, { open = true } = {}) {
             imported.data.byteOffset,
             imported.data.byteOffset + imported.data.byteLength,
           );
+    // A PDF we can reach again on this device never needs a second copy: the
+    // catalog keeps a reference, a cover and the reader's own notes. Formats we
+    // convert (EPUB, CBZ, MOBI…) still need their generated pages stored.
+    const reference =
+      format === "pdf" ? sources.referenceFrom(picked) : { kind: "stored" };
+    const copyStored = sources.keepsCopy(reference);
     let existing = await store.get("pdfFiles", hash);
     if (!existing) {
       const doc = await pdfjs.getDocument({
@@ -349,10 +356,10 @@ async function importPDF(file, { open = true } = {}) {
         c = document.createElement("canvas");
       c.width = vp.width;
       c.height = vp.height;
-      await p.render({ canvasContext: c.getContext("2d"), viewport: vp }).promise;
+      await p.render({ canvasContext: c.getContext("2d"), viewport: vp })
+        .promise;
       existing = {
         pdfHash: hash,
-        data: buffer,
         title: imported.title || file.name.replace(/\.[^.]+$/, ""),
         sourceName: file.name,
         sourceFormat: imported.format || "pdf",
@@ -360,8 +367,17 @@ async function importPDF(file, { open = true } = {}) {
         fileSize: file.size,
         cover: c.toDataURL("image/webp", 0.7),
         importedAt: Date.now(),
+        source: reference,
       };
+      if (copyStored) existing.data = buffer;
       await doc.destroy();
+      await sources.rememberSource(hash, reference, picked);
+      await store.put("pdfFiles", existing);
+    } else if (!copyStored && sources.keepsCopy(existing.source)) {
+      // Re-adding a book we already hold is the moment to stop duplicating it.
+      existing.source = reference;
+      delete existing.data;
+      await sources.rememberSource(hash, reference, picked);
       await store.put("pdfFiles", existing);
     }
     if (open) await openBook(existing);
@@ -375,6 +391,56 @@ async function importPDF(file, { open = true } = {}) {
     $("#loading").hidden = true;
   }
 }
+/**
+ * A linked book whose file has moved, been deleted or lost its permission.
+ * Nothing is lost on our side — the notes, cover and position are all still
+ * here — so the reader is offered the file back rather than an error.
+ */
+async function offerRelink(b, error) {
+  const permission = error?.reason === "permission";
+  const d = dialog(
+    permission ? "FlipVault needs the file again" : "That file has moved",
+    `<p>FlipVault keeps your books where you saved them, so a 40&nbsp;MB PDF costs nothing on top. <strong>${b.title}</strong> ${
+      permission
+        ? "is still on this device, but the app no longer has permission to read it."
+        : "has been moved, renamed or deleted since you added it."
+    } Point FlipVault at it again and everything — notes, highlights, your page — is exactly where you left it.</p>`,
+    `<button id="relinkFind" class="primary">Find the file</button><button id="relinkRemove" class="secondary">Remove from library</button>`,
+  );
+  $("#relinkFind").onclick = run(async () => {
+    d.close();
+    let picks = [];
+    try {
+      picks = await sources.pickBookFiles();
+    } catch {
+      toast("No file picker answered. Try again from My library.");
+      return;
+    }
+    if (!picks.length) return;
+    const file = await sources.fileFor(picks[0]);
+    const data = await file.arrayBuffer();
+    if ((await store.fingerprint(data)) !== b.pdfHash) {
+      toast("That is a different book. Import it separately to keep both.");
+      return;
+    }
+    const reference = sources.referenceFrom(picks[0]);
+    const updated = { ...b, source: reference };
+    if (sources.keepsCopy(reference)) updated.data = data;
+    else delete updated.data;
+    await sources.rememberSource(b.pdfHash, reference, picks[0]);
+    await store.put("pdfFiles", updated);
+    await openBook(updated);
+    toast("Found it. Right where you left it.");
+  });
+  $("#relinkRemove").onclick = run(async () => {
+    d.close();
+    if (book?.pdfHash === b.pdfHash) book = null;
+    await sources.forgetSource(b.pdfHash);
+    await store.remove("pdfFiles", b.pdfHash);
+    await renderHome();
+  });
+}
+
 async function openBook(b) {
   if (state) await save();
   renderToken++;
@@ -383,9 +449,21 @@ async function openBook(b) {
   thumbs.clear();
   textCache.clear();
   pageRenders.clear();
+  let bytes;
+  try {
+    bytes = await sources.readBookBytes(b);
+  } catch (error) {
+    if (error instanceof sources.SourceUnavailable) {
+      await offerRelink(b, error);
+      return;
+    }
+    throw error;
+  }
   book = b;
-  pdf = await pdfjs.getDocument({ ...pdfOptions, data: b.data.slice(0) })
-    .promise;
+  pdf = await pdfjs.getDocument({
+    ...pdfOptions,
+    data: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes),
+  }).promise;
   state = (await store.get("readingState", b.pdfHash)) || getState(b.pdfHash);
   state.textHighlights ??= {};
   page = Math.max(1, Math.min(pdf.numPages, state.lastPage));
@@ -427,24 +505,42 @@ function isSpread() {
 function fitSize() {
   const stage = $("#stage"),
     spread = isSpread(),
-    aspect = cache.get(page)?.aspect || 0.737;
+    aspect = cache.get(page)?.aspect || 0.737,
+    focused = document.body.classList.contains("focus-mode"),
+    compact = innerWidth < 700;
+  // In focus mode the toolbar and the thumbnail rail float above the page, so
+  // the paper may use the whole stage. Only the glass margins (and, on wide
+  // screens, the side rail) still take room away from the text column.
+  const reserveY = focused && compact ? 8 : 78;
+  const reserveX = compact ? (focused ? 10 : 38) : 170;
   const h = Math.min(
-    stage.clientHeight - 78,
-    (stage.clientWidth - (innerWidth < 650 ? 38 : 170)) /
-      (aspect * (spread ? 2 : 1)),
+    stage.clientHeight - reserveY,
+    (stage.clientWidth - reserveX) / (aspect * (spread ? 2 : 1)),
   );
   return { h: Math.max(140, h), w: Math.max(140, h) * aspect };
 }
 const pageRenders = new Map();
+// How many page bitmaps we keep around. Each one is a full-resolution canvas,
+// so the window is deliberately narrow: the visible page, its two neighbours
+// (prefetched so a turn never waits on a raster) and nothing else.
+const PAGE_CACHE_WINDOW = 1;
 function renderTarget(scaleBoost = zoom) {
+  // Rasterise at the screen's own pixel density. Capping below devicePixelRatio
+  // (the old 2.35 floor) left the compositor upscaling every page, which is
+  // exactly why text looked softer than a native reader on the same PDF.
   const memory = navigator.deviceMemory || 4;
-  const mobile = matchMedia("(max-width: 700px)").matches;
-  const dprCap = memory <= 2 ? 2 : memory <= 4 || mobile ? 2.35 : 2.75;
+  const dprCap = memory <= 2 ? 2.5 : 3.25;
   return Math.min(dprCap, devicePixelRatio || 1) * Math.min(scaleBoost, 3);
 }
 function cached(n, scaleBoost = zoom) {
   const entry = cache.get(n);
-  return !!entry && entry.res >= renderTarget(scaleBoost);
+  if (!entry) return false;
+  // `res` alone is not enough: a bitmap rastered for a short stage keeps its
+  // scale ratio but has too few pixels once the stage grows. Reuse it only
+  // when it was rendered for (at least) the current layout height.
+  return (
+    entry.res >= renderTarget(scaleBoost) && entry.cssH >= fitSize().h - 0.5
+  );
 }
 async function getPageCanvas(n, scaleBoost = zoom) {
   if (n < 1 || n > pdf.numPages) return null;
@@ -460,8 +556,10 @@ async function getPageCanvas(n, scaleBoost = zoom) {
       v = p.getViewport({ scale: 1 });
     const size = fitSize();
     const memory = navigator.deviceMemory || 4;
+    // Enough headroom for a 3x raster of an A4 page, capped so that a single
+    // page can never dwarf the device's GPU memory.
     const pixelBudget =
-      memory <= 2 ? 4_500_000 : memory <= 4 ? 6_500_000 : 8_500_000;
+      memory <= 2 ? 8_000_000 : memory <= 4 ? 12_000_000 : 16_000_000;
     const scale = Math.min(
       (target * size.h) / v.height,
       Math.sqrt(pixelBudget / (v.width * v.height)),
@@ -478,13 +576,14 @@ async function getPageCanvas(n, scaleBoost = zoom) {
     const entry = {
       canvas: c,
       aspect: v.width / v.height,
+      cssH: size.h,
       res: target,
       pdfWidth: v.width,
       pdfHeight: v.height,
       viewport: vp,
       pdfPage: p,
     };
-    if (pdf === activeDocument && Math.abs(n - page) <= 2) {
+    if (pdf === activeDocument && Math.abs(n - page) <= PAGE_CACHE_WINDOW) {
       const cachedEntry = cache.get(key);
       if (!cachedEntry || cachedEntry.res <= target) cache.set(key, entry);
     }
@@ -538,9 +637,32 @@ function drawTextHighlights(ctx, n, w, h) {
     ctx.restore();
   }
 }
+// A composited sheet (page + highlights + clips) used by the page-fold
+// renderer. Building one costs a full-size canvas plus two blits, so the
+// results are kept while their source raster lives and reused across turns.
+const composites = new Map();
+const COMPOSITE_LIMIT = 3;
+function dropComposites() {
+  composites.clear();
+}
+function annotationStamp(n) {
+  if (!state) return "0";
+  const marks = (state.textHighlights?.[n] || []).map(
+    (h) => `${h.id}:${h.color}:${h.rects?.length || 0}`,
+  );
+  const clips = state.paperclips
+    .filter((c) => c.page === n)
+    .map(
+      (c) => `${c.id}:${c.edge}:${c.color}:${Math.round(c.position * 1000)}`,
+    );
+  return `${marks.join("|")}#${clips.join("|")}`;
+}
 async function composite(n) {
   const e = await getPageCanvas(n);
   if (!e) return null;
+  const stamp = annotationStamp(n);
+  const hit = composites.get(n);
+  if (hit && hit.source === e.canvas && hit.stamp === stamp) return hit.canvas;
   const c = document.createElement("canvas");
   c.width = e.canvas.width;
   c.height = e.canvas.height;
@@ -548,13 +670,64 @@ async function composite(n) {
   ctx.drawImage(e.canvas, 0, 0);
   drawTextHighlights(ctx, n, c.width, c.height);
   drawClips(ctx, n, c.width, c.height);
+  composites.set(n, { source: e.canvas, canvas: c, stamp });
+  while (composites.size > COMPOSITE_LIMIT) {
+    const oldest = composites.keys().next().value;
+    if (oldest === n) break;
+    composites.delete(oldest);
+  }
   return c;
+}
+// The fold animation is transient and moves fast; rasterising it at the full
+// 3x page resolution triples the per-frame fill cost for no visible gain.
+const CURL_MAX_EDGE = 1200;
+function curlSheet(sheet) {
+  if (!sheet) return null;
+  const edge = Math.max(sheet.width, sheet.height);
+  if (edge <= CURL_MAX_EDGE) return sheet;
+  const s = CURL_MAX_EDGE / edge;
+  const copy = document.createElement("canvas");
+  copy.width = Math.round(sheet.width * s);
+  copy.height = Math.round(sheet.height * s);
+  const ctx = copy.getContext("2d");
+  ctx.imageSmoothingQuality = "medium";
+  ctx.drawImage(sheet, 0, 0, copy.width, copy.height);
+  return copy;
+}
+let prefetchTimer = 0;
+function prefetchNeighbours() {
+  clearTimeout(prefetchTimer);
+  prefetchTimer = setTimeout(() => {
+    const doc = pdf;
+    if (!doc || document.hidden) return;
+    const order = [page + 1, page - 1];
+    const step = () => {
+      if (pdf !== doc) return;
+      const n = order.shift();
+      if (n === undefined) return;
+      if (n < 1 || n > doc.numPages) return step();
+      if (cached(n)) return step();
+      getPageCanvas(n)
+        .then((entry) => (entry ? composite(n) : null))
+        .then(
+          () => setTimeout(step, 16),
+          () => setTimeout(step, 16),
+        );
+    };
+    step();
+  }, 180);
 }
 const activeTextLayers = new WeakMap();
 
 function visibleLayers() {
   const pairs = [
-    { page: Number($("#rightPage").dataset.page) || page, text: $("#textLayer"), search: $("#searchLayer"), selection: $("#selectionLayer"), highlights: $("#highlightLayer") },
+    {
+      page: Number($("#rightPage").dataset.page) || page,
+      text: $("#textLayer"),
+      search: $("#searchLayer"),
+      selection: $("#selectionLayer"),
+      highlights: $("#highlightLayer"),
+    },
   ];
   if (!$("#leftPage").hidden)
     pairs.unshift({
@@ -577,7 +750,9 @@ function projectRects(overlay, rects, className, dataset) {
   for (const rect of rects) {
     const div = document.createElement("div");
     div.className = className;
-    if (dataset) for (const [key, value] of Object.entries(dataset)) div.dataset[key] = value;
+    if (dataset)
+      for (const [key, value] of Object.entries(dataset))
+        div.dataset[key] = value;
     div.style.left = `${rect.x * 100}%`;
     div.style.top = `${rect.y * 100}%`;
     div.style.width = `${rect.w * 100}%`;
@@ -625,8 +800,6 @@ async function renderTextLayer(n, entry, container) {
   }
 }
 
-
-
 // --- selection ----------------------------------------------------------
 function caretFromPoint(x, y) {
   let range = document.caretRangeFromPoint?.(x, y);
@@ -659,8 +832,7 @@ function usefulRange(range) {
 // fall back to the surrounding line so a press always produces something the
 // reader can highlight, copy or look up.
 function nearestTextRange(node, offset) {
-  const element =
-    node?.nodeType === Node.TEXT_NODE ? node.parentElement : node;
+  const element = node?.nodeType === Node.TEXT_NODE ? node.parentElement : node;
   const span = element?.closest?.("span");
   if (!span) return null;
   const line = document.createRange();
@@ -684,11 +856,19 @@ function nearbyTextRange(layer, x, y) {
   if (hit && layer.contains(hit)) {
     const direct = textRangeOfSpan(hit);
     if (direct) return direct;
-    for (let node = hit.previousElementSibling; node; node = node.previousElementSibling) {
+    for (
+      let node = hit.previousElementSibling;
+      node;
+      node = node.previousElementSibling
+    ) {
       const range = textRangeOfSpan(node);
       if (range) return range;
     }
-    for (let node = hit.nextElementSibling; node; node = node.nextElementSibling) {
+    for (
+      let node = hit.nextElementSibling;
+      node;
+      node = node.nextElementSibling
+    ) {
       const range = textRangeOfSpan(node);
       if (range) return range;
     }
@@ -733,7 +913,8 @@ function wordRangeAtPoint(x, y) {
     const textLayer = layer?.querySelector(".text-layer");
     if (!textLayer) continue;
     const box = textLayer.getBoundingClientRect();
-    if (x < box.left || x > box.right || y < box.top || y > box.bottom) continue;
+    if (x < box.left || x > box.right || y < box.top || y > box.bottom)
+      continue;
     const near = nearbyTextRange(textLayer, x, y);
     if (near) return near;
   }
@@ -746,10 +927,18 @@ function paintSelection() {
   const layer = selectionLayerFor(selectionRange);
   const pageEl = pageElement(layer);
   if (!pageEl) return;
-  const overlay = layer.id === "leftTextLayer" ? $("#leftSelectionLayer") : $("#selectionLayer");
+  const overlay =
+    layer.id === "leftTextLayer"
+      ? $("#leftSelectionLayer")
+      : $("#selectionLayer");
   projectRects(
     overlay,
-    mergeRects(relativeRects(selectionRange.getClientRects(), pageEl.getBoundingClientRect())),
+    mergeRects(
+      relativeRects(
+        selectionRange.getClientRects(),
+        pageEl.getBoundingClientRect(),
+      ),
+    ),
     "selection-rect",
   );
 }
@@ -815,9 +1004,13 @@ function updateSelectionActions(reposition = true) {
   // Measure after the bar is visible so it can be clamped to the screen.
   const width = actions.offsetWidth || 280,
     height = actions.offsetHeight || 44;
-  const left = Math.max(8, Math.min(innerWidth - width - 8, rect.left + rect.width / 2 - width / 2));
+  const left = Math.max(
+    8,
+    Math.min(innerWidth - width - 8, rect.left + rect.width / 2 - width / 2),
+  );
   const above = rect.top - height - 12;
-  const top = above > 64 ? above : Math.min(innerHeight - height - 8, rect.bottom + 12);
+  const top =
+    above > 64 ? above : Math.min(innerHeight - height - 8, rect.bottom + 12);
   actions.style.left = `${left}px`;
   actions.style.top = `${Math.max(64, top)}px`;
   if (!menu.hidden) {
@@ -968,7 +1161,10 @@ async function highlightSelection() {
   const pageNumber = Number(layer?.dataset.page) || page;
   if (!pageEl) return;
   const rects = mergeRects(
-    relativeRects(selectionRange.getClientRects(), pageEl.getBoundingClientRect()),
+    relativeRects(
+      selectionRange.getClientRects(),
+      pageEl.getBoundingClientRect(),
+    ),
   );
   if (!rects.length) return;
   state.textHighlights ??= {};
@@ -1049,7 +1245,9 @@ function renderMeaningEntry(entry) {
     if (!groups.has(sense.p)) groups.set(sense.p, []);
     groups.get(sense.p).push(sense);
   }
-  return `<article class="meaning-entry"><h3>${esc(entry.word)}</h3>${[...groups]
+  return `<article class="meaning-entry"><h3>${esc(entry.word)}</h3>${[
+    ...groups,
+  ]
     .map(
       ([pos, senses]) =>
         `<div class="meaning-group"><span class="meaning-pos">${esc(pos)}</span><ol>${senses
@@ -1126,11 +1324,17 @@ function commentSelection() {
   const rect = selectionSnapshot.rect;
   const bounds =
     selectionSnapshot.box ||
-    (pageNumber === page ? $("#rightPage") : $("#leftPage")).getBoundingClientRect();
+    (pageNumber === page
+      ? $("#rightPage")
+      : $("#leftPage")
+    ).getBoundingClientRect();
   const position = rect
     ? Math.max(
         0.02,
-        Math.min(0.98, (rect.top + rect.height / 2 - bounds.top) / bounds.height),
+        Math.min(
+          0.98,
+          (rect.top + rect.height / 2 - bounds.top) / bounds.height,
+        ),
       )
     : 0.5;
   $("#selectionMenu").hidden = true;
@@ -1285,16 +1489,19 @@ async function paintPages(token) {
   );
   centerFilmOnPage();
   cache.forEach((v, n) => {
-    if (Math.abs(n - page) > 2) {
+    if (Math.abs(n - page) > PAGE_CACHE_WINDOW) {
       v.canvas.width = 1;
       cache.delete(n);
     }
   });
+  for (const n of [...composites.keys()])
+    if (Math.abs(n - page) > 1) composites.delete(n);
   renderHighlightOverlays();
   paintSearchOverlay();
   if (selectionRange) paintSelection();
   scheduleSave();
   updateReadingStats();
+  prefetchNeighbours();
   if ($("#reference").hidden === false) showReference(referencePage);
 }
 let pendingNav = null;
@@ -1326,8 +1533,12 @@ async function turn(dir) {
   if (turning || page + dir < 1 || page + dir > pdf.numPages) return;
   turning = true;
   try {
-    const current = await composite(page),
-      next = await composite(page + dir);
+    const [now, upcoming] = await Promise.all([
+      composite(page),
+      composite(page + dir),
+    ]);
+    const current = curlSheet(now),
+      next = curlSheet(upcoming);
     const reverse = rtl ? dir > 0 : dir < 0;
     curl.begin(current, next, current.height * 0.88, reverse);
     curl.p = {
@@ -1353,7 +1564,7 @@ async function turn(dir) {
         });
     };
     // A dropped animation frame must never leave the reader stuck mid-turn.
-    watchdog = setTimeout(land, 1600);
+    watchdog = setTimeout(land, 900);
     curl.release(true, land);
   } catch (e) {
     turning = false;
@@ -1667,7 +1878,7 @@ function bookCard(book, stateForBook, currentHash) {
   const total = book.pageCount || 1;
   const lastPage = Math.max(1, Math.min(total, stateForBook?.lastPage || 1));
   const progress = Math.round((lastPage / total) * 100);
-  return `<article class="home-book${book.pdfHash === currentHash ? " current" : ""}" data-hash="${book.pdfHash}"><button class="home-book-open" data-open="${book.pdfHash}" aria-label="Open ${esc(book.title)}"><span class="home-book-cover"><img src="${book.cover}" alt="" loading="lazy"><span class="home-book-ring"></span></span><span class="home-book-body"><strong>${esc(book.title)}</strong><small>${total} pages · ${Math.round((book.fileSize || 0) / 1024)} KB</small><span class="home-progress"><span style="width:${progress}%"></span></span><small class="home-progress-label">${book.pdfHash === currentHash ? "Reading now" : lastPage > 1 ? `Page ${lastPage} of ${total} · ${progress}%` : "Not started"}</small></span></button><button class="home-book-remove" data-remove="${book.pdfHash}" aria-label="Remove ${esc(book.title)}" title="Remove from this device">${icon("trash-2")}</button></article>`;
+  return `<article class="home-book${book.pdfHash === currentHash ? " current" : ""}" data-hash="${book.pdfHash}"><button class="home-book-open" data-open="${book.pdfHash}" aria-label="Open ${esc(book.title)}"><span class="home-book-cover"><img src="${book.cover}" alt="" loading="lazy"><span class="home-book-ring"></span></span><span class="home-book-body"><strong>${esc(book.title)}</strong><small title="${sources.keepsCopy(book.source) ? "A copy lives inside FlipVault" : `${esc(book.source?.name || book.sourceName || "The original file")} · read in place, nothing duplicated`}">${total} pages · ${sources.keepsCopy(book.source) ? `${Math.round((book.fileSize || 0) / 1024)} KB in the vault` : "linked · 0 KB copied"}</small><span class="home-progress"><span style="width:${progress}%"></span></span><small class="home-progress-label">${book.pdfHash === currentHash ? "Reading now" : lastPage > 1 ? `Page ${lastPage} of ${total} · ${progress}%` : "Not started"}</small></span></button><button class="home-book-remove" data-remove="${book.pdfHash}" aria-label="Remove ${esc(book.title)}" title="Remove from this device">${icon("trash-2")}</button></article>`;
 }
 
 async function renderHome() {
@@ -1700,7 +1911,9 @@ async function renderHome() {
     continueCard.replaceChildren();
   }
   $("#homeGrid").innerHTML = ordered.length
-    ? ordered.map((b) => bookCard(b, stateFor(b.pdfHash), book?.pdfHash)).join("")
+    ? ordered
+        .map((b) => bookCard(b, stateFor(b.pdfHash), book?.pdfHash))
+        .join("")
     : `<button id="homeEmptyAdd" class="home-empty">${icon("plus")}<strong>Add your first book</strong><span>PDF, EPUB, MOBI/AZW, CBZ/CBR, DjVu, TXT or HTML — imported on this device.</span></button>`;
   $("#homeEmptyAdd")?.addEventListener("click", () => $("#pdfFile").click());
   $$("[data-open]").forEach(
@@ -1717,7 +1930,9 @@ async function renderHome() {
         const hash = el.dataset.remove;
         const target = books.find((b) => b.pdfHash === hash);
         if (book?.pdfHash === hash) {
-          toast("You are reading this book. Open another one before removing it.");
+          toast(
+            "You are reading this book. Open another one before removing it.",
+          );
           return;
         }
         if (
@@ -1726,6 +1941,7 @@ async function renderHome() {
           )
         )
           return;
+        await sources.forgetSource(hash);
         await store.remove("pdfFiles", hash);
         await renderHome();
         toast("Book removed from this device.");
@@ -1757,8 +1973,7 @@ async function showHome() {
   document.body.classList.add("at-home");
   document.body.classList.remove("focus-mode", "focus-filmstrip");
   clearSelection();
-  $("#focusPanel").hidden = true;
-  $("#focusTools").setAttribute("aria-expanded", "false");
+  closeReaderTools();
   $("#reference").hidden = true;
   $("#resumeReference").hidden = true;
   $("#bookTitle").textContent = "Welcome";
@@ -1798,21 +2013,27 @@ function showClips() {
   openDrawer(
     "Little things, kept.",
     "Your paperclips, notes & highlighted passages.",
-    `<div class="drawer-stat"><strong>${clips.length}</strong><span>paperclips</span><strong>${highlights.reduce((total, [, items]) => total + items.length, 0)}</strong><span>highlights</span></div><button id="drawerAddClip" class="secondary full">${icon("plus")} Clip this page</button><div class="notes-list">${clips
-      .map(
-        (c) =>
-          `<button class="note-card" data-clip="${c.id}"><span class="note-clip">${clipSVG(c.color)}</span><div><small>PAGE ${c.page} · ${c.edge.toUpperCase()} EDGE</small><strong>${esc(c.note || "An important page")}</strong>${c.quote ? `<small class="quote-preview">“${esc(c.quote.slice(0, 110))}${c.quote.length > 110 ? "…" : ""}”</small>` : ""}</div>${icon("arrow-up-right")}</button>`,
-      )
-      .join("") || '<div class="empty-state">No paperclips yet.<br>Keep a thought. Mark a discovery.</div>'}</div><h3 class="section-title">Highlighted passages</h3><div class="notes-list">${highlights
-      .map(([n, items]) =>
-        items
-          .map(
-            (item) =>
-              `<button class="note-card" data-page="${n}" data-highlight="${item.id}"><span class="marker-dot" style="background:${item.color}"></span><div><small>PAGE ${n}</small><strong>“${esc(item.text.slice(0, 120))}${item.text.length > 120 ? "…" : ""}”</strong></div>${icon("arrow-up-right")}</button>`,
-          )
-          .join(""),
-      )
-      .join("") || '<p class="muted">Select text on a page, then tap Highlight to keep a passage here.</p>'}</div>`,
+    `<div class="drawer-stat"><strong>${clips.length}</strong><span>paperclips</span><strong>${highlights.reduce((total, [, items]) => total + items.length, 0)}</strong><span>highlights</span></div><button id="drawerAddClip" class="secondary full">${icon("plus")} Clip this page</button><div class="notes-list">${
+      clips
+        .map(
+          (c) =>
+            `<button class="note-card" data-clip="${c.id}"><span class="note-clip">${clipSVG(c.color)}</span><div><small>PAGE ${c.page} · ${c.edge.toUpperCase()} EDGE</small><strong>${esc(c.note || "An important page")}</strong>${c.quote ? `<small class="quote-preview">“${esc(c.quote.slice(0, 110))}${c.quote.length > 110 ? "…" : ""}”</small>` : ""}</div>${icon("arrow-up-right")}</button>`,
+        )
+        .join("") ||
+      '<div class="empty-state">No paperclips yet.<br>Keep a thought. Mark a discovery.</div>'
+    }</div><h3 class="section-title">Highlighted passages</h3><div class="notes-list">${
+      highlights
+        .map(([n, items]) =>
+          items
+            .map(
+              (item) =>
+                `<button class="note-card" data-page="${n}" data-highlight="${item.id}"><span class="marker-dot" style="background:${item.color}"></span><div><small>PAGE ${n}</small><strong>“${esc(item.text.slice(0, 120))}${item.text.length > 120 ? "…" : ""}”</strong></div>${icon("arrow-up-right")}</button>`,
+            )
+            .join(""),
+        )
+        .join("") ||
+      '<p class="muted">Select text on a page, then tap Highlight to keep a passage here.</p>'
+    }</div>`,
   );
   $("#drawerAddClip").onclick = () => editClip();
   $$("[data-clip]").forEach(
@@ -1875,7 +2096,8 @@ async function navigateSearchHit(index) {
   if (!searchHits.length) return;
   activeSearchHit = (index + searchHits.length) % searchHits.length;
   const hit = searchHits[activeSearchHit];
-  $("#searchStatus").textContent = `${activeSearchHit + 1} of ${searchHits.length}`;
+  $("#searchStatus").textContent =
+    `${activeSearchHit + 1} of ${searchHits.length}`;
   $("#previousSearchHit").disabled = false;
   $("#nextSearchHit").disabled = false;
   $("#selectSearchHit").disabled = false;
@@ -2031,7 +2253,12 @@ function applyTheme() {
   if (label) label.textContent = themeLabel();
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta && ["cream", "mocha", "slate", "dark"].includes(theme)) {
-    const tint = { cream: "#14100c", mocha: "#100d09", slate: "#0b0f12", dark: "#060b09" };
+    const tint = {
+      cream: "#14100c",
+      mocha: "#100d09",
+      slate: "#0b0f12",
+      dark: "#060b09",
+    };
     meta.content = tint[theme];
   } else if (meta) applyBackground();
 }
@@ -2110,8 +2337,9 @@ function applyArtwork() {
       `--${surface}-art`,
       image ? `url("${image.dataUrl}")` : "none",
     );
-    root.dataset[surface === "home" ? "homeArt" : "readerArt"] =
-      image ? "on" : "off";
+    root.dataset[surface === "home" ? "homeArt" : "readerArt"] = image
+      ? "on"
+      : "off";
   }
   root.style.setProperty("--art-dim", String(artwork.dim ?? 0.62));
 }
@@ -2120,7 +2348,8 @@ function applyArtwork() {
 // the foreground, so "change every time I open the app" means exactly that.
 function rotateArtwork() {
   if (!artwork.rotate) return;
-  if (artworkPool("home").length < 2 || artworkPool("reader").length < 2) return;
+  if (artworkPool("home").length < 2 || artworkPool("reader").length < 2)
+    return;
   artworkShown = { home: artworkShown.home, reader: artworkShown.reader };
   applyArtwork();
 }
@@ -2153,7 +2382,9 @@ function showBackgrounds(target = "reader") {
     <span class="menu-label">${surface === "home" ? "READING ROOMS" : "DESKS"}</span>
     <div class="background-grid" id="backgroundGrid">
       <button class="background-tile background-none" data-artwork="" aria-pressed="${!artwork[surface]}">${icon("ban")}<span>No background</span></button>
-      ${artworkPool(surface).map((image) => artworkTile(image, surface)).join("")}
+      ${artworkPool(surface)
+        .map((image) => artworkTile(image, surface))
+        .join("")}
     </div>
     <p class="background-note">The rooms and desks are included with the app. ${artwork.images.length ? `${artwork.images.length} of your own image${artwork.images.length === 1 ? "" : "s"} ${artwork.images.length === 1 ? "is" : "are"} added after them.` : "Add your own below and it will join the rotation."}</p>
     <span class="menu-label">ADVANCED</span>
@@ -2172,7 +2403,9 @@ function showBackgrounds(target = "reader") {
     const image = artworkPool(surface).find((i) => i.id === artwork[surface]);
     const preview = $("#backgroundPreview");
     if (preview)
-      preview.style.backgroundImage = image ? `url("${image.dataUrl}")` : "none";
+      preview.style.backgroundImage = image
+        ? `url("${image.dataUrl}")`
+        : "none";
     $$("#backgroundGrid [data-artwork]").forEach((tile) =>
       tile.setAttribute(
         "aria-pressed",
@@ -2197,9 +2430,7 @@ function showBackgrounds(target = "reader") {
         await saveArtwork();
         paint();
         toast(
-          tile.dataset.artwork
-            ? "Background updated."
-            : "Background removed.",
+          tile.dataset.artwork ? "Background updated." : "Background removed.",
         );
       })),
   );
@@ -2230,10 +2461,14 @@ function showBackgrounds(target = "reader") {
   });
   $("#artworkDim").oninput = (event) => {
     artwork.dim = Number(event.target.value) / 100;
-    document.documentElement.style.setProperty("--art-dim", String(artwork.dim));
+    document.documentElement.style.setProperty(
+      "--art-dim",
+      String(artwork.dim),
+    );
     event.target
       .closest(".dialog-body")
-      .querySelector("label[for=artworkDim]")?.replaceChildren(
+      .querySelector("label[for=artworkDim]")
+      ?.replaceChildren(
         document.createTextNode(
           `DIM THE ARTWORK · ${Math.round(artwork.dim * 100)}%`,
         ),
@@ -2261,7 +2496,9 @@ async function addArtworkFromFile(file) {
   artwork.images = [...artwork.images, image];
   artwork[surface] = image.id;
   await saveArtwork();
-  toast(`${image.name} is now your ${surface === "home" ? "library" : "reading room"} background.`);
+  toast(
+    `${image.name} is now your ${surface === "home" ? "library" : "reading room"} background.`,
+  );
   showBackgrounds(surface);
 }
 
@@ -2481,7 +2718,9 @@ async function studySummary() {
     ]),
   ].sort((a, b) => a - b);
   if (!pages.length) {
-    toast("Highlight a passage or add a paperclip to build your study summary.");
+    toast(
+      "Highlight a passage or add a paperclip to build your study summary.",
+    );
     return;
   }
   toast("Collecting your study pages…");
@@ -2611,7 +2850,12 @@ async function showReference(n) {
   head.addEventListener("pointerdown", (event) => {
     if (event.target.closest("button,input")) return;
     const box = panel.getBoundingClientRect();
-    const start = { x: event.clientX, y: event.clientY, left: box.left, top: box.top };
+    const start = {
+      x: event.clientX,
+      y: event.clientY,
+      left: box.left,
+      top: box.top,
+    };
     head.setPointerCapture(event.pointerId);
     const move = (e) => {
       applyReferenceBox({
@@ -2644,7 +2888,12 @@ async function showReference(n) {
   grip.addEventListener("pointerdown", (event) => {
     event.preventDefault();
     const box = panel.getBoundingClientRect();
-    const start = { x: event.clientX, y: event.clientY, width: box.width, height: box.height };
+    const start = {
+      x: event.clientX,
+      y: event.clientY,
+      width: box.width,
+      height: box.height,
+    };
     grip.setPointerCapture(event.pointerId);
     const move = (e) => {
       applyReferenceBox({
@@ -2684,6 +2933,81 @@ function updateReadingStats() {
     toast("A lovely little reading session. Time to rest your eyes.");
   }
 }
+// --- system back navigation ---------------------------------------------
+// One back press always peels a single layer: an open dialog, drawer, tools
+// sheet or menu first, then the selection, then the reader itself. Only when
+// there is nothing left to dismiss does the app hand the press back to
+// Android (which minimises it).
+function dismissTopLayer() {
+  const dialog = $("#dialog");
+  if (dialog?.open) {
+    dialog.close();
+    return true;
+  }
+  if (!$("#drawer").hidden) {
+    closeDrawer();
+    return true;
+  }
+  if (!$("#resumeDrawer").hidden) {
+    $("#resumeDrawer").hidden = true;
+    return true;
+  }
+  if (closeReaderTools()) return true;
+  if (!$("#popover").hidden) {
+    $("#popover").hidden = true;
+    document
+      .querySelectorAll('[data-owner][aria-expanded="true"]')
+      .forEach((el) => el.setAttribute("aria-expanded", "false"));
+    return true;
+  }
+  if (!$("#readerSearch").hidden) {
+    closeSearch();
+    return true;
+  }
+  if (!$("#selectionMenu").hidden) {
+    closeSelectionMenus();
+    return true;
+  }
+  if (selectionRange) {
+    clearSelection();
+    return true;
+  }
+  if (!$("#reference").hidden) {
+    $("#reference").hidden = true;
+    $("#resumeReference").hidden = false;
+    return true;
+  }
+  return false;
+}
+async function handleBackPress() {
+  if (dismissTopLayer()) return true;
+  if (document.fullscreenElement) {
+    await document.exitFullscreen().catch(() => {});
+    return true;
+  }
+  if (pdf && !document.body.classList.contains("at-home")) {
+    clearTimeout(saveTimer);
+    await save().catch(() => {});
+    await showHome();
+    return true;
+  }
+  return false;
+}
+async function installBackHandler() {
+  if (!store.isNative()) return;
+  try {
+    const { App } = await import("@capacitor/app");
+    await App.addListener("backButton", () => {
+      run(async () => {
+        const handled = await handleBackPress();
+        if (!handled) await App.minimizeApp();
+      })();
+    });
+  } catch {
+    /* Older WebViews without the plugin simply keep the default behaviour. */
+  }
+}
+
 function readerToolsBody() {
   const filmOn = !$("#filmstrip").hidden;
   const focusOn = document.body.classList.contains("focus-mode");
@@ -2696,6 +3020,20 @@ function readerToolsBody() {
     <p class="fine-print">Select text by pressing and holding a word, then keep dragging to extend the selection.</p>`;
 }
 
+// Reads the viewport the user actually sees. Android WebView can report a
+// layout width that differs from the visual viewport (and keeps reporting it
+// while the panel is open), which is how the tools panel used to be positioned
+// partly off the left edge of the screen.
+function visualWidth() {
+  return visualViewport?.width || innerWidth;
+}
+function closeReaderTools() {
+  const panel = $("#focusPanel");
+  if (!panel || panel.hidden) return false;
+  panel.hidden = true;
+  $("#focusTools").setAttribute("aria-expanded", "false");
+  return true;
+}
 function openReaderTools() {
   const panel = $("#focusPanel"),
     button = $("#focusTools");
@@ -2703,9 +3041,17 @@ function openReaderTools() {
   clearSelection();
   closeSelectionMenus();
   panel.innerHTML = readerToolsBody();
-  const box = button.getBoundingClientRect();
-  panel.style.top = `${Math.round(box.bottom + 8)}px`;
-  panel.style.right = `${Math.max(8, Math.round(innerWidth - box.right))}px`;
+  // Below 700px the panel is a bottom sheet pinned by CSS alone, so no script
+  // arithmetic can push it outside the screen. Wider layouts still drop the
+  // panel out of its button.
+  if (innerWidth > 700) {
+    const box = button.getBoundingClientRect();
+    panel.style.top = `${Math.round(box.bottom + 8)}px`;
+    panel.style.right = `${Math.max(8, Math.round(visualWidth() - box.right))}px`;
+  } else {
+    panel.style.top = "";
+    panel.style.right = "";
+  }
   panel.hidden = false;
   button.setAttribute("aria-expanded", "true");
   refreshIcons();
@@ -2716,10 +3062,11 @@ function openReaderTools() {
   };
   const act = (id, fn) => {
     const el = $("#" + id);
-    if (el) el.onclick = () => {
-      close();
-      fn();
-    };
+    if (el)
+      el.onclick = () => {
+        close();
+        fn();
+      };
   };
   $("#minimizeFocusTools").onclick = close;
   act("toolLayout", () => setTimeout(() => toggleMenu("layout", showLayout)));
@@ -2729,20 +3076,26 @@ function openReaderTools() {
   act("toolTimer", () => {
     focusEnd = focusEnd ? 0 : Date.now() + 20 * 60000;
     updateReadingStats();
-    toast(focusEnd ? "Twenty minutes, just you and your book." : "Reading timer stopped.");
+    toast(
+      focusEnd
+        ? "Twenty minutes, just you and your book."
+        : "Reading timer stopped.",
+    );
   });
   act("toolFullscreen", () =>
     run(async () => {
       if (document.fullscreenElement) await document.exitFullscreen();
       else await document.documentElement.requestFullscreen();
-    })()
+    })(),
   );
   act("toolGuide", showHelp);
   act("toolTour", () => showTutorial(0));
-  act("toolHome", () => run(async () => {
-    await save();
-    showHome();
-  })());
+  act("toolHome", () =>
+    run(async () => {
+      await save();
+      showHome();
+    })(),
+  );
   act("toolBookmark", () => editClip());
   act("toolSound", () => $("#sound").click());
   $("#toolFilmstrip").onclick = () => {
@@ -2821,7 +3174,8 @@ function showTutorial(step = 0) {
 }
 function updateFocusFilmstrip() {
   const control = $("#toolFilmstrip");
-  if (control) control.setAttribute("aria-pressed", String(!$("#filmstrip").hidden));
+  if (control)
+    control.setAttribute("aria-pressed", String(!$("#filmstrip").hidden));
   $("#filmToggle").classList.toggle("active", !$("#filmstrip").hidden);
 }
 function showHelp() {
@@ -2867,9 +3221,13 @@ async function prepareCurl(g) {
   const activePage = page,
     activePdf = pdf;
   try {
-    const current = await composite(page),
-      next = await composite(page + g.dir);
+    const [now, upcoming] = await Promise.all([
+      composite(page),
+      composite(page + g.dir),
+    ]);
     if (gesture !== g || pdf !== activePdf || page !== activePage) return;
+    const current = curlSheet(now),
+      next = curlSheet(upcoming);
     if (!pointers.has(g.pointerId) && !g.releaseEvent) return;
     const y = g.anchorY;
     const anchor = g.interior
@@ -3103,10 +3461,7 @@ async function pointerEnd(e, cancel = false) {
     // horizontal drag on it goes back, mirroring "drag anywhere".
     const dx = e.clientX - g.startX,
       dy = e.clientY - g.startY;
-    if (
-      Math.hypot(dx, dy) < 8 ||
-      horizontalIntent(dx, dy)
-    ) {
+    if (Math.hypot(dx, dy) < 8 || horizontalIntent(dx, dy)) {
       await go(g.leftPage);
       return;
     }
@@ -3192,7 +3547,27 @@ on("theme", () => toggleMenu("theme", showThemes));
 on("layout", () => toggleMenu("layout", showLayout));
 on("vault", showVault);
 on("export", () => toggleMenu("export", showExport));
-on("import", () => $("#pdfFile").click());
+on("import", () =>
+  run(async () => {
+    // The platform picker hands back a durable reference, so the book keeps
+    // living wherever the reader saved it. Anything else falls back to the
+    // plain file input, which does have to store a copy.
+    if (!sources.canReference()) {
+      $("#pdfFile").click();
+      return;
+    }
+    let picks;
+    try {
+      picks = await sources.pickBookFiles();
+    } catch {
+      $("#pdfFile").click();
+      return;
+    }
+    if (!picks.length) return;
+    const file = await sources.fileFor(picks[0]);
+    await importPDF(file, { picked: picks[0] });
+  })(),
+);
 $("#homeImport").onclick = () => $("#pdfFile").click();
 $("#homeBackup").onclick = run(() => showVault());
 $("#crumbHome").onclick = run(() => showHome());
@@ -3310,6 +3685,7 @@ window.addEventListener("resize", () => {
     if (!pdf) return;
     syncFocusWithViewport();
     cache.clear();
+    dropComposites();
     render().catch(fail);
   }, 250);
 });
@@ -3372,7 +3748,10 @@ async function openWithUrl(url) {
     toast("That file type is not supported yet.");
     return;
   }
-  await importPDF(file);
+  // If Android lets us keep the file itself, remember it instead of copying
+  // the shared document into the vault.
+  const picked = await sources.adoptUri(url, name).catch(() => null);
+  await importPDF(file, { picked });
 }
 
 async function listenForSharedDocuments() {
@@ -3467,6 +3846,7 @@ async function init() {
     navigator.serviceWorker
       .register(import.meta.env.BASE_URL + "sw.js")
       .catch(() => {});
+  await installBackHandler();
   await listenForSharedDocuments().catch(() => {});
 }
 init().catch(fail);
