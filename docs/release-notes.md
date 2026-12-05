@@ -2,9 +2,22 @@
 
 A private, offline reading room for Android and the browser. PDF pages retain their source rendering; supported ebooks, text and comic archives are converted locally into page-based reading copies.
 
-> **1.7.0 is the build to install.** It is signed with the same key as every FlipVault Pro release, so it updates in place and keeps your library. The optional **FlipVault Preview** APK is a separate install with its own library and cannot update FlipVault Pro.
+> **1.8.0 is the build to install.** It is signed with the same key as every FlipVault Pro release, so it updates in place and keeps your library. The optional **FlipVault Preview** APK is a separate install with its own library and cannot update FlipVault Pro.
 
-## What is new in 1.7.0 — the reading-room release
+## What is new in 1.8.0 — the quiet-turning release
+
+Six reports, checked against the code before anything was changed. Five were real, one was already partly fixed, and every fix is at the cause.
+
+- **One import door.** The Import button, the home hero and the empty shelf now share a single path: ask the platform for files (Android's document picker, or the browser's file picker), then import **everything that comes back** instead of only the first file. The plain file input is a fallback for platforms that cannot hand back a durable reference, not the default route. Books imported before this release, whose PDF is still copied inside the vault, can be reclaimed: **Vault backup & restore → Space held by book copies → link the original**. The copy is deleted only after the file you choose hashes to the same document, so notes, highlights, bookmarks and your page stay exactly where they are.
+- **The page never dims to turn.** The "Reading … on this device" veil was only ever meant for an import, and it was never cleared — turn a page and the sentence came back over the page you had just opened. The veil now belongs to opening a book and disappears the moment the first page is painted. Text extraction is no longer awaited before the page is readable; it runs on the PDF.js worker, cancels itself when you turn again, and repaints the search overlay when it lands.
+- **Pages are measured one by one.** Every page was fitted using the aspect ratio of whichever page happened to be open, so in a book whose pages differ in size a prefetched neighbour was rasterised at the wrong height and thrown away the instant it arrived. Each page is now fitted from its own shape, cache reuse is judged with the same one-pixel tolerance the rasteriser uses, and the next page is prefetched **before** the previous one.
+- **Thumbnails know their place.** A dozen 0.13-scale thumbnail rasters used to be queued on the same worker the visible page was waiting for. They now go through one queue that yields to every turn, raster and text extraction, and the in-memory thumbnail cache is capped at 240 entries instead of growing with the book.
+- **A swipe leaves the page alone.** The chrome and the thumbnail strip used to wake on any pointer movement, so the very swipe that turned a page put the HUD back over it. Only a deliberate, non-drag tap — under 8 px of travel, under 600 ms — reveals them now; drags, pinches, pans and long presses do not.
+- **Linked books are honest about their grant.** Android's `takePersistableUriPermission` can refuse, and the plugin used to swallow that refusal and report success, which would turn a "linked" book into a broken one at the next launch. The plugin now asks the system's persisted-permission list and reports per file, and the reader keeps a copy for any file it could not make durable.
+- **Export works for linked books.** Annotated export read `book.data`, which a linked book does not have. It reads the book's source now, and if the file has moved it offers **Find the file** instead of failing.
+- **Smaller, cleaner package.** The DjVu engine shipped two WebAssembly builds (scalar and SIMD) for a choice made at runtime; the reader already requires a WebView new enough to have SIMD, so only the SIMD build is emitted (−573 KB in the APK). A native install never registers the service worker, and now also unregisters any worker an older build left behind and clears the app's own Cache Storage — IndexedDB, where your books and notes live, is not touched. The release job refuses to package more than one DjVu binary or a `sw.js`. The eleven built-in background photographs stay JPEG: measured, WebP at quality 80 saved 15% overall but made one photograph 25% *larger*, so the originals are kept.
+
+### What was new in 1.7.0 — the reading-room release
 
 Six things were wrong next to a dedicated native reader on the same PDF. All six are fixed at the source, not papered over, and every one of them still works with the phone in aeroplane mode.
 

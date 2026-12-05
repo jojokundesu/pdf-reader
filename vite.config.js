@@ -21,6 +21,37 @@ export default defineConfig({
   },
   plugins: [
     {
+      // djvu-rs imports its scalar and SIMD WebAssembly builds side by side and
+      // chooses between them at runtime, so Rollup emitted both binaries into
+      // the bundle (and the APK). The reader already requires a WebView new
+      // enough to have WASM SIMD, so the scalar build is replaced by a small
+      // module that explains the situation if it is ever reached.
+      name: "single-djvu-wasm",
+      enforce: "pre",
+      resolveId(source, importer) {
+        if (!importer?.includes("djvu-rs")) return null;
+        if (source !== "./scalar/djvu_rs.js") return null;
+        return new URL("./src/djvu-scalar-stub.js", import.meta.url).pathname;
+      },
+      // Vite also turns the loader's dynamic `new URL('./<variant>/…wasm')`
+      // into a map of every matching binary, which emits the scalar WASM even
+      // though its glue module is gone. Drop that exact asset from the bundle:
+      // nothing can select it any more, and the APK should not carry it.
+      generateBundle(_options, bundle) {
+        const scalar = readFileSync(
+          "node_modules/djvu-rs/scalar/djvu_rs_bg.wasm",
+        );
+        for (const [fileName, output] of Object.entries(bundle)) {
+          if (output.type !== "asset" || !fileName.endsWith(".wasm")) continue;
+          const source = Buffer.isBuffer(output.source)
+            ? output.source
+            : Buffer.from(output.source);
+          if (source.length === scalar.length && source.equals(scalar))
+            delete bundle[fileName];
+        }
+      },
+    },
+    {
       name: "offline-shell",
       configureServer(server) {
         server.middlewares.use((req, res, next) => {

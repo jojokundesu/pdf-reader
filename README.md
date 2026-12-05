@@ -36,6 +36,18 @@ Releases are published from the `main` branch. Each one is signed with a permane
 
 Older preview builds were signed with temporary debug keys. Android cannot update those in place: uninstall one of them once, install the release above, then restore your vault and re-import your PDFs. Do that only after exporting a backup. Details are in [docs/android-signing.md](docs/android-signing.md).
 
+## 1.8.0 · quiet-turning release
+
+Six audit findings, each verified in the code before it was touched:
+
+- **Import** — one path behind every trigger (toolbar, home hero, empty shelf), importing every selected file and referencing it in place. Legacy copied PDFs can be relinked from the vault dialog, with a byte-for-byte check before the copy is removed.
+- **Page turns** — the loading veil belongs to opening a book only; text extraction runs after the canvas is painted and cancels itself; each page is fitted from its own aspect ratio; the forward page is prefetched first.
+- **Thumbnails** — queued behind the page you are reading instead of competing with it, with a capped cache.
+- **Chrome** — the HUD and thumbnail strip wake on a deliberate tap, never on a swipe, drag, pinch or long press.
+- **Linked books** — the Android plugin reports the real outcome of `takePersistableUriPermission`, so a reference that cannot survive a restart is stored as a copy instead.
+- **Export** — reads the book's source bytes; a moved file offers relinking.
+- **Packaging** — one DjVu WASM (SIMD) instead of two (−573 KB), no service worker in a native install plus one-time cleanup of old workers and caches, and a release-time asset check.
+
 ## 1.7.0 · reading-room release
 
 Six fixes from an in-depth Android audit, all at the root:
