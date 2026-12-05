@@ -2807,7 +2807,9 @@ body {
   border: 1px solid #ffffff12;
   border-radius: 12px;
   overflow: hidden;
-  transition: border-color 0.2s, transform 0.2s;
+  transition:
+    border-color 0.2s,
+    transform 0.2s;
 }
 .home-book:hover {
   border-color: #c9dda640;
@@ -2870,7 +2872,9 @@ body {
   padding: 9px;
   color: #7f9187;
   opacity: 0;
-  transition: opacity 0.2s, color 0.2s;
+  transition:
+    opacity 0.2s,
+    color 0.2s;
 }
 .home-book:hover .home-book-remove,
 .home-book-remove:focus-visible {
@@ -3471,4 +3475,90 @@ body {
   flex-wrap: wrap;
   gap: 7px;
   margin-bottom: 8px;
+}
+
+/* ── Phone reading layout ────────────────────────────────────────────────────
+   On a phone the paper is the interface. Chrome (toolbar, caption, thumbnail
+   rail) floats above it and fades away once the reader settles, so the page
+   can run edge to edge instead of sitting inside a wooden frame with a tall
+   strip nailed under it. */
+@media (max-width: 700px) {
+  .focus-mode main {
+    padding: 0;
+  }
+  .focus-mode .stage {
+    height: 100dvh;
+    min-height: 100dvh;
+  }
+  .focus-mode .book-viewport {
+    padding: 0 4px;
+  }
+  /* One sheet of paper, not a stack of them: the stacked shadows and the spine
+     gradient used to eat real millimetres of the text column. */
+  .focus-mode .page {
+    box-shadow: none;
+  }
+  .focus-mode .book-surface {
+    filter: drop-shadow(0 8px 16px #0007);
+  }
+  .focus-mode .stage-caption {
+    display: none;
+  }
+  /* Reader tools as a bottom sheet: pinned to the visual viewport by CSS
+     alone, so script-side arithmetic can never slide it off the left edge. */
+  .focus-tools-panel {
+    position: fixed;
+    top: auto !important;
+    left: 8px;
+    right: 8px;
+    bottom: max(8px, env(safe-area-inset-bottom));
+    width: auto;
+    max-height: 74dvh;
+    padding: 14px 14px calc(14px + env(safe-area-inset-bottom));
+    border-radius: 20px;
+  }
+  .focus-tools-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .focus-tools-grid button span {
+    white-space: normal;
+    text-align: left;
+    line-height: 1.25;
+  }
+  .focus-tools-panel .fine-print {
+    text-align: left;
+    overflow-wrap: anywhere;
+  }
+  /* The thumbnail scrubber stays — slimmer, calmer, and out of the way. */
+  .focus-mode.focus-filmstrip .bottom-panel {
+    left: 6px;
+    right: 6px;
+    bottom: max(6px, env(safe-area-inset-bottom));
+    padding: 4px 8px 5px;
+    border-radius: 12px;
+    transition:
+      opacity 0.3s ease,
+      transform 0.3s ease;
+  }
+  .focus-mode.focus-filmstrip .filmstrip {
+    height: 52px;
+    gap: 8px;
+    padding: 2px 2px 0;
+  }
+  .focus-mode.focus-filmstrip .thumb-paper {
+    width: 32px;
+    height: 44px;
+    border-width: 1px;
+    border-radius: 3px;
+    padding: 1px;
+  }
+  .focus-mode.focus-filmstrip .thumb {
+    min-width: 32px;
+    width: 32px;
+  }
+  .focus-mode.focus-filmstrip.hud-idle .bottom-panel {
+    opacity: 0;
+    transform: translateY(8px);
+    pointer-events: none;
+  }
 }

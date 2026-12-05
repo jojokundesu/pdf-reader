@@ -5,13 +5,24 @@ const request = (r) =>
     r.onerror = () => reject(r.error);
   });
 let db;
+// Bumped to 2 when book files stopped being copied into the vault: `sources`
+// holds the lightweight references (a File System Access handle, or nothing at
+// all for a plain content:// URI kept on the record) so the catalog itself
+// stays small enough to read in one go.
+const DB_VERSION = 2;
 export async function openDB() {
   db = await new Promise((resolve, reject) => {
-    const r = indexedDB.open("FlipVaultDB", 1);
+    const r = indexedDB.open("FlipVaultDB", DB_VERSION);
     r.onupgradeneeded = () => {
-      r.result.createObjectStore("pdfFiles", { keyPath: "pdfHash" });
-      r.result.createObjectStore("readingState", { keyPath: "pdfHash" });
-      r.result.createObjectStore("settings");
+      const database = r.result;
+      if (!database.objectStoreNames.contains("pdfFiles"))
+        database.createObjectStore("pdfFiles", { keyPath: "pdfHash" });
+      if (!database.objectStoreNames.contains("readingState"))
+        database.createObjectStore("readingState", { keyPath: "pdfHash" });
+      if (!database.objectStoreNames.contains("settings"))
+        database.createObjectStore("settings");
+      if (!database.objectStoreNames.contains("sources"))
+        database.createObjectStore("sources", { keyPath: "pdfHash" });
     };
     r.onsuccess = () => resolve(r.result);
     r.onerror = () => reject(r.error);
@@ -186,7 +197,11 @@ export function validateState(s) {
       bad();
   }
   for (const [page, items] of Object.entries(highlights)) {
-    if (!/^[1-9][0-9]*$/.test(page) || !Array.isArray(items) || items.length > 5000)
+    if (
+      !/^[1-9][0-9]*$/.test(page) ||
+      !Array.isArray(items) ||
+      items.length > 5000
+    )
       bad();
     for (const item of items) {
       if (

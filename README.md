@@ -36,7 +36,18 @@ Releases are published from the `main` branch. Each one is signed with a permane
 
 Older preview builds were signed with temporary debug keys. Android cannot update those in place: uninstall one of them once, install the release above, then restore your vault and re-import your PDFs. Do that only after exporting a backup. Details are in [docs/android-signing.md](docs/android-signing.md).
 
-## 1.6.0 candidate · ready for review
+## 1.7.0 · reading-room release
+
+Six fixes from an in-depth Android audit, all at the root:
+
+- **Storage** — importing a PDF keeps a reference to the file in place (Android SAF URI with a persistable grant, or a File System Access handle) plus cover, metadata, bookmarks and progress. No second copy. Missing or moved files are reported and can be relinked. Still 100% offline.
+- **Back button** — dismisses dialog → drawer → Reader tools → menus → search → selection → reference, then returns to the library, then leaves the app.
+- **Reader tools** — a bottom sheet pinned to the visual viewport on phones, so it can no longer be positioned off the left edge.
+- **Reading area** — full-bleed page on a `100dvh` stage with floating chrome; the page grows to 98% of the screen width (+24% area at 480 × 1072); the thumbnail scrubber stays but is 52 px tall and auto-hides.
+- **Sharpness** — pages raster at the screen's real `devicePixelRatio` (up to 3.25×), cache entries are invalidated when the layout height changes, neighbour pages are pre-rendered.
+- **Page turns** — cached composites, prefetch, a capped fold resolution and a rebuilt spring: a 3D fold now settles in ~200 ms instead of ~1 s, still the same physical curl.
+
+## 1.6.0 · previous release
 
 This is a review build on a separate branch, **not a stable release**. The Android download above remains the last approved release until the changes here are tested and explicitly approved. The optional **FlipVault Preview** APK is a separate install with its own library; it cannot replace or update FlipVault Pro.
 

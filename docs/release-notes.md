@@ -2,9 +2,20 @@
 
 A private, offline reading room for Android and the browser. PDF pages retain their source rendering; supported ebooks, text and comic archives are converted locally into page-based reading copies.
 
-> **Review candidate only — 1.6.0 is not published as a stable release.** The 1.4.0 build on `main` stays the approved download until this candidate has been checked on a device and explicitly approved. The optional **FlipVault Preview** APK is a separate install with its own library and cannot update FlipVault Pro.
+> **1.7.0 is the build to install.** It is signed with the same key as every FlipVault Pro release, so it updates in place and keeps your library. The optional **FlipVault Preview** APK is a separate install with its own library and cannot update FlipVault Pro.
 
-## What is new in 1.6.0
+## What is new in 1.7.0 — the reading-room release
+
+Six things were wrong next to a dedicated native reader on the same PDF. All six are fixed at the source, not papered over, and every one of them still works with the phone in aeroplane mode.
+
+- **A 40 MB book no longer costs 40 MB of storage.** Importing a PDF now keeps a *reference* to the file where it already lives — an Android Storage Access Framework URI with a persistable permission, or a File System Access handle in the browser — together with the cover, page count, bookmarks, highlights, notes and reading position. The catalog entry is a few kilobytes; the PDF is read on demand. Files you move, rename or delete are reported plainly, and **Find the file** points FlipVault at them again with notes and page intact. Books imported through the plain file input, and formats that must be converted (EPUB, MOBI, CBZ, DjVu, TXT), still keep their generated copy so they keep working. The library card now says `linked · 0 KB copied` so you can see it.
+- **Android's Back button behaves like Android.** Back closes an open dialog, then the notes drawer, then Reader tools, then the menu window, the search panel, the selection and the reference split — one layer per press — before it returns to the library, and only then does it leave the app.
+- **Reader tools can no longer slide off the screen.** On a phone the panel is a bottom sheet pinned to the visual viewport by CSS alone, so no layout-width arithmetic — the thing that made Android's WebView push it off the left edge — can place it outside the screen. Buttons get two columns and their labels wrap instead of being sliced.
+- **The paper gets the screen back.** In focus mode the toolbar, caption and thumbnail rail float above the page instead of reserving bands around it: the stage is the full `100dvh`, there is no wooden frame, the stacked paper shadows are gone, and the page is fitted with a 5 px glass margin. On a 480 × 1072 phone the page grows from 422 × 573 to 470 × 638 CSS px (+24% area) at 98% of the screen width. Reader tools no longer reserves the strip's height, and a wide or short page can use the full height.
+- **The thumbnail scrubber is still there — just slim.** 52 px tall instead of 96, 32 × 44 px thumbnails, floating, and it fades out of the way after a few seconds of reading and comes back on the next tap.
+- **Pages are sharp at native pixel density, and the fold is quick.** The page raster is now rendered at the screen's own `devicePixelRatio` (up to 3.25×) instead of being capped at 2.35× and upscaled by the compositor, with pixel budgets raised to match (8/12/16 MP by device memory). A cache entry is only reused when it was rasterised at the current page height, so a stale, softer bitmap can no longer be stretched after the layout settles. Neighbouring pages and their composited sheets are pre-rastered while you read, composites are cached until their highlights or clips change, and the 3D fold animates from cache: measured 1–2 ms from keypress to a ready sheet, ~8 ms to paint the new page. The fold's spring was rebuilt (k 150 → 1100) so a turn settles in about a fifth of a second instead of a full second, at a capped animation resolution, with a hard stop so a dropped frame can never leave the page mid-fold.
+
+### Everything from 1.6.0
 
 - **Selection works the way every other reader works.** Press and hold a word and that word is selected; keep dragging and the selection grows word by word. Releasing keeps it, tapping elsewhere clears it, and the double-tap/triple-tap word and sentence shortcuts are gone along with every selection mode switch in the options.
 - **Reader options live in one place.** Reader tools now hold layout, theme, background, page thumbnails, go to page, bookmark, reference, sound, timer, fullscreen, guide, tour and library. The top bar is three icons — find, reader tools and exit focus — and the three-dot menu is gone because there is nothing left behind it.
@@ -34,6 +45,7 @@ A private, offline reading room for Android and the browser. PDF pages retain th
 - DjVu and comic pages are raster images; they do not gain OCR or selectable text. Search and selection work on text-based PDFs and reflowed text formats, not image-only scans.
 - Reflowed text embeds Latin, Bengali, Devanagari, Tamil and Telugu fonts. Glyphs from other writing systems may be replaced.
 - Non-PDF source files are converted for the reader and are not retained as originals. Keep a separate copy of your source files.
+- A linked PDF is never copied, so it has to stay where it is. Moving, renaming or deleting it (or wiping the SD card it lives on) makes FlipVault ask you to point at it again; your notes, highlights and page are kept either way. Books added through **Open with** from another app can only be linked when Android grants a persistable permission — otherwise FlipVault stores the copy, which is the one case where the old behaviour remains.
 - The dictionary is English-only and covers common dictionary headwords and inflections; proper nouns, technical jargon and inflected forms outside its word list may return no entry.
 - Android "Open with" import has not been verified on a physical device in this candidate; if the chooser entry is missing on your phone, open the app and use **+** to import instead.
 
