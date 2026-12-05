@@ -1199,7 +1199,12 @@ try {
   assert.deepEqual(errors, []);
   console.log("PASS no uncaught browser errors");
   if (process.env.TEST_OFFLINE) {
-    await p.waitForFunction(() => navigator.serviceWorker.controller);
+    // A cold install has to fill a cache with the whole shell (dictionary
+    // included) before the worker can control the page; on a loaded CI runner
+    // that is slower than the 30 s default and says nothing about the app.
+    await p.waitForFunction(() => navigator.serviceWorker.controller, null, {
+      timeout: 120000,
+    });
     await context.setOffline(true);
     await p.reload();
     await ready();
