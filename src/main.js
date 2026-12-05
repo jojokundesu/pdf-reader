@@ -221,7 +221,7 @@ let clipColor = "#b9c6ce",
 const app = $("#app");
 app.innerHTML = `
 <aside class="rail"><a class="brand" href="#" aria-label="FlipVault home">${icon("book-open")}</a><div class="rail-group">${btn("library", "library-big", "Your library")}${btn("reader", "book-open-text", "Reading room", "active")}${btn("clips", "paperclip", "Paperclips, notes & highlights")}${btn("search", "search", "Search this book")}</div><div class="rail-bottom">${btn("help", "circle-help", "Help & getting started")}<span class="avatar">Y</span></div></aside>
-<div class="shell"><header class="topbar hud"><button id="homeBrand" class="wordmark" aria-label="Go to my library">FlipVault <span>PRO</span></button><div class="breadcrumb"><button id="crumbHome" class="crumb-home">My library</button>${icon("chevron-right")}<strong id="bookTitle">Welcome</strong></div><div class="top-actions">${btn("focusSearch", "search", "Find in this book", "icon-btn top-icon")}${btn("focusTools", "sliders-horizontal", "Reader tools", "icon-btn top-icon")}${btn("exitFocus", "minimize", "Exit focus mode", "icon-btn top-icon")}<button id="vault" class="vault-pill">${icon("shield-check")}<span>Saved on device</span><b></b></button>${btn("import", "plus", "Import a book", "import-btn")}</div></header>
+<div class="shell"><header class="topbar hud"><button id="homeBrand" class="wordmark" aria-label="Go to my library">FlipVault <span>PRO</span></button><div class="breadcrumb"><button id="crumbHome" class="crumb-home">My library</button>${icon("chevron-right")}<strong id="bookTitle">Welcome</strong></div><div class="top-actions">${btn("focusSearch", "search", "Find in this book", "icon-btn top-icon")}${btn("clipsTop", "paperclip", "Paperclips, notes & highlights", "icon-btn top-icon")}${btn("focusTools", "sliders-horizontal", "Reader tools", "icon-btn top-icon")}${btn("exitFocus", "minimize", "Exit focus mode", "icon-btn top-icon")}<button id="vault" class="vault-pill">${icon("shield-check")}<span>Saved on device</span><b></b></button>${btn("import", "plus", "Import a book", "import-btn")}</div></header>
 <main><section id="home" class="home" aria-label="Your library"><div class="home-hero"><div><div class="eyebrow">YOUR READING ROOM</div><h1>A little less noise. A little more book.</h1><p class="home-sub">Everything you read and mark stays on this device.</p></div><div class="home-hero-actions"><button id="homeImport" class="primary home-import">${icon("plus")}<span>Add a book</span></button><button id="homeBackup" class="secondary home-backup">${icon("shield-check")}<span>Back up reading data</span></button></div></div><div id="homeContinue" class="home-continue" hidden></div><div class="home-head-row"><h2 class="home-title">Your books</h2><span id="homeCount" class="home-count"></span></div><div id="homeGrid" class="home-grid"></div></section>
 <div class="workspace-header hud"><div><div class="eyebrow">YOUR READING ROOM</div><h1>A little less noise. A little more book.</h1></div><button id="focus" class="subtle">${icon("maximize")}<span>Focus mode</span></button></div>
 <div class="reader-toolbar hud"><div class="toolbar-group"><button id="layout" class="text-btn">${icon("panels-top-left")}<span>Auto spread</span>${icon("chevron-down")}</button><span class="divider"></span><button id="theme" class="text-btn">${icon("sun")}<span>Original paper</span>${icon("chevron-down")}</button></div><div class="toolbar-group"><span class="tool-label">TOOLS</span>${btn("addClip", "paperclip", "Attach a paperclip")}</div></div>
@@ -332,7 +332,7 @@ function scheduleSave(delay = null) {
   lastScheduledPage = page;
   saveTimer = setTimeout(() => save().catch(fail), Math.max(0, delay));
 }
-async function importPDF(file, { open = true, picked = null } = {}) {
+async function importPDF(file, { open = true, picked = null, stay = false } = {}) {
   showVeil(`Reading ${file.name} on this device…`);
   try {
     const sourceData = await file.arrayBuffer();
@@ -393,7 +393,9 @@ async function importPDF(file, { open = true, picked = null } = {}) {
       await store.put("pdfFiles", existing);
     }
     if (open) await openBook(existing);
-    else await renderHome();
+    // A second book in the same selection must not yank the reader back to the
+    // shelf out from under the book the first one just opened.
+    else if (!stay) await renderHome();
     toast(
       imported.format === "pdf"
         ? "Your book is ready. Make yourself at home."
@@ -1634,25 +1636,20 @@ async function turn(dir) {
     };
     curl.draw();
     pageAudio.play();
-    let landed = false;
-    let watchdog = null;
-    const land = () => {
-      if (landed) return;
-      landed = true;
-      clearTimeout(watchdog);
-      page += dir;
-      render()
-        .catch(fail)
-        .finally(() => {
-          turning = false;
-          const nextNav = pendingNav;
-          pendingNav = null;
-          if (nextNav && nextNav !== page) go(nextNav, true);
-        });
-    };
-    // A dropped animation frame must never leave the reader stuck mid-turn.
-    watchdog = setTimeout(land, 900);
-    curl.release(true, land);
+    // The page is committed the moment the sheet starts to fall. The fold is a
+    // picture of the old page lifting away, so what sits underneath is already
+    // the next page: waiting for the sheet to come to rest meant half a second
+    // of staring at a page that had been replaced in a few milliseconds.
+    page += dir;
+    turning = false;
+    render()
+      .catch(fail)
+      .finally(() => {
+        const nextNav = pendingNav;
+        pendingNav = null;
+        if (nextNav && nextNav !== page) go(nextNav, true);
+      });
+    curl.release(true, () => {});
   } catch (e) {
     turning = false;
     throw e;
@@ -3178,7 +3175,7 @@ function readerToolsBody() {
     <span class="menu-label">APPEARANCE</span>
     <div class="focus-tools-row"><button id="toolLayout" class="chip">${icon("panels-top-left")}${mode === "auto" ? "Auto spread" : mode === "spread" ? "Book spread" : "Single page"}</button><button id="toolTheme" class="chip">${icon("sun")}${themeLabel()}</button><button id="toolBackground" class="chip">${icon("image")}Background</button></div>
     <span class="menu-label">PAGES</span>
-    <div class="focus-tools-grid"><button id="toolFilmstrip" aria-pressed="${filmOn}">${icon("gallery-horizontal-end")}<span>Page thumbnails</span></button><button id="toolGoToPage">${icon("book-open")}<span>Go to page</span></button><button id="toolBookmark">${icon("bookmark-plus")}<span>Bookmark page</span></button><button id="toolReference">${icon("panels-left-bottom")}<span>Reference view</span></button><button id="toolSound">${icon(muted ? "volume-x" : "volume-2")}<span>${muted ? "Sound off" : "Page sound"}</span></button><button id="toolTimer">${icon("timer")}<span>${focusEnd ? "Stop timer" : "20-min ritual"}</span></button>${fullscreenAvailable ? `<button id="toolFullscreen">${icon("expand")}<span>Fullscreen</span></button>` : ""}<button id="toolGuide">${icon("circle-help")}<span>Reader guide</span></button><button id="toolTour">${icon("book-open-check")}<span>Guided tour</span></button><button id="toolHome">${icon("library-big")}<span>My library</span></button></div>
+    <div class="focus-tools-grid"><button id="toolFilmstrip" aria-pressed="${filmOn}">${icon("gallery-horizontal-end")}<span>Page thumbnails</span></button><button id="toolGoToPage">${icon("book-open")}<span>Go to page</span></button><button id="toolBookmark">${icon("bookmark-plus")}<span>Bookmark page</span></button><button id="toolReference">${icon("panels-left-bottom")}<span>Reference view</span></button><button id="toolSound">${icon(muted ? "volume-x" : "volume-2")}<span>${muted ? "Sound off" : "Page sound"}</span></button><button id="toolTimer">${icon("timer")}<span>${focusEnd ? "Stop timer" : "20-min ritual"}</span></button>${fullscreenAvailable ? `<button id="toolFullscreen">${icon("expand")}<span>Fullscreen</span></button>` : ""}<button id="toolClips">${icon("paperclip")}<span>Notes &amp; highlights</span></button><button id="toolGuide">${icon("circle-help")}<span>Reader guide</span></button><button id="toolTour">${icon("book-open-check")}<span>Guided tour</span></button><button id="toolHome">${icon("library-big")}<span>My library</span></button></div>
     <p class="fine-print">Select text by pressing and holding a word, then keep dragging to extend the selection.</p>`;
 }
 
@@ -3250,6 +3247,7 @@ function openReaderTools() {
       else await document.documentElement.requestFullscreen();
     })(),
   );
+  act("toolClips", showClips);
   act("toolGuide", showHelp);
   act("toolTour", () => showTutorial(0));
   act("toolHome", () =>
@@ -3606,12 +3604,13 @@ async function pointerEnd(e, cancel = false) {
     });
     turning = true;
     if (complete) pageAudio.play();
-    curl.release(complete, (done) => {
-      if (done) page += g.dir;
-      render()
-        .catch(fail)
-        .finally(() => (turning = false));
-    });
+    // Same rule as a key press: the sheet that flies away is a picture of the
+    // page being left, so the next page can be swapped in underneath it at
+    // once. A drag that snaps back keeps the page it started on.
+    if (complete) page += g.dir;
+    turning = false;
+    if (complete) render().catch(fail);
+    curl.release(complete, () => {});
     return;
   }
   if (cancel) {
@@ -3702,6 +3701,7 @@ $("#focusTools").onclick = () => {
 on("library", showHome);
 on("reader", openLastBook);
 on("clips", showClips);
+on("clipsTop", showClips);
 on("search", showSearch);
 on("help", showHelp);
 on("addClip", () => editClip());
@@ -3718,14 +3718,21 @@ on("export", () => toggleMenu("export", showExport));
  * store a copy.
  */
 async function importFromPlatform() {
-  let picks;
+  const startedAt = performance.now();
+  let picks = [];
   try {
     picks = await sources.pickBookFiles({ multiple: true });
-  } catch {
-    $("#pdfFile").click();
+  } catch (error) {
+    console.warn("Platform picker failed, using the file chooser", error);
+  }
+  if (!picks.length) {
+    // A picker a person actually used takes seconds to answer. An instant empty
+    // answer means the platform never showed one, and a tap that does nothing
+    // is the one thing an import button must never do: fall back to the plain
+    // file chooser, which is a synchronous part of this same tap.
+    if (performance.now() - startedAt < 400) $("#pdfFile").click();
     return;
   }
-  if (!picks.length) return;
   for (let i = 0; i < picks.length; i += 1) {
     const pick = picks[i];
     try {
@@ -3735,13 +3742,13 @@ async function importFromPlatform() {
       await importPDF(file, {
         picked: pick.persisted === false ? null : pick,
         open: i === 0,
+        stay: i > 0,
       });
     } catch (error) {
       console.warn("Import failed", pick?.name, error);
       toast(`${pick?.name || "That file"} could not be added.`);
     }
   }
-  if (picks.length > 1) await renderHome();
 }
 function startBookImport() {
   if (!sources.canReference()) {

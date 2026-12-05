@@ -3541,9 +3541,21 @@ body {
       transform 0.3s ease;
   }
   .focus-mode.focus-filmstrip .filmstrip {
-    height: 52px;
+    /* Tall enough for the paper *and* its page number: at 52px the number was
+       pushed out of the strip's own scroll box, which is why the thumbnails
+       stopped showing what page they were. */
+    height: 62px;
     gap: 8px;
     padding: 2px 2px 0;
+  }
+  .focus-mode.focus-filmstrip .thumb-number {
+    font-size: 9px;
+    font-weight: 600;
+    margin-top: 4px;
+    color: #a9c39a;
+  }
+  .focus-mode.focus-filmstrip .thumb.selected .thumb-number {
+    color: #e2f3bd;
   }
   .focus-mode.focus-filmstrip .thumb-paper {
     width: 32px;
@@ -3555,10 +3567,5 @@ body {
   .focus-mode.focus-filmstrip .thumb {
     min-width: 32px;
     width: 32px;
-  }
-  .focus-mode.focus-filmstrip.hud-idle .bottom-panel {
-    opacity: 0;
-    transform: translateY(8px);
-    pointer-events: none;
   }
 }

@@ -29,12 +29,33 @@ const hasFilePicker = () =>
   typeof window.showOpenFilePicker === "function";
 
 let pluginPromise;
+/**
+ * The native plugin, or null on a platform without one.
+ *
+ * The promise deliberately resolves to a *box* rather than to the plugin
+ * object: a Capacitor plugin is a Proxy that throws for any property it does
+ * not implement, and `then` is one of them. Returning the plugin from a `.then`
+ * callback made the promise try to adopt it as a thenable, which threw
+ * `"SourceFiles.then()" is not implemented on web`, left the cached promise
+ * resolving to null, and turned every pick into a TypeError — so "Add a book"
+ * did nothing at all on Android. Boxing it keeps the proxy out of the promise
+ * machinery entirely.
+ */
 function nativePlugin() {
   if (!isNative()) return null;
   pluginPromise ??= import("@capacitor/core")
-    .then(({ registerPlugin }) => registerPlugin("SourceFiles"))
+    .then(({ registerPlugin }) => ({ plugin: registerPlugin("SourceFiles") }))
     .catch(() => null);
   return pluginPromise;
+}
+
+/**
+ * Resolve the box, never the plugin itself: an `async` function that returns
+ * the proxy re-introduces the very thenable adoption the box exists to avoid.
+ */
+async function pluginBox() {
+  const pending = nativePlugin();
+  return pending ? await pending : null;
 }
 
 /** True when this platform can reference a file instead of copying it. */
@@ -56,9 +77,9 @@ const isReadable = (name) => READABLE.includes(extensionOf(name));
  * copy instead of linking to it.
  */
 export async function pickBookFiles({ multiple = false } = {}) {
-  const plugin = nativePlugin();
+  const plugin = (await pluginBox())?.plugin;
   if (plugin) {
-    const { files } = (await (await plugin).pick({ multiple })) || {};
+    const { files } = (await plugin.pick({ multiple })) || {};
     return (files || []).map((file) => ({
       kind: "uri",
       uri: file.uri,
@@ -116,7 +137,7 @@ export async function pickBookFiles({ multiple = false } = {}) {
  */
 export async function adoptUri(uri, name = "") {
   if (typeof uri !== "string" || !uri.startsWith("content://")) return null;
-  const plugin = await nativePlugin();
+  const plugin = (await pluginBox())?.plugin;
   if (!plugin) return null;
   try {
     const { persisted } = await plugin.persist({ uri });
@@ -191,9 +212,9 @@ export async function forgetSource(pdfHash) {
   const reference = (await store.get("pdfFiles", pdfHash).catch(() => null))
     ?.source;
   if (reference?.kind === "uri") {
-    const plugin = nativePlugin();
+    const plugin = (await pluginBox())?.plugin;
     if (plugin)
-      await (await plugin).release({ uri: reference.uri }).catch(() => {});
+      await plugin.release({ uri: reference.uri }).catch(() => {});
   }
 }
 
@@ -260,10 +281,10 @@ export async function sourceStatus(record) {
     }
   }
   if (reference.kind === "uri") {
-    const plugin = nativePlugin();
+    const plugin = (await pluginBox())?.plugin;
     if (!plugin) return "ok";
     try {
-      const { exists } = await (await plugin).stat({ uri: reference.uri });
+      const { exists } = await plugin.stat({ uri: reference.uri });
       return exists ? "ok" : "missing";
     } catch {
       return "missing";

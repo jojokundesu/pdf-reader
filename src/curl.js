@@ -140,10 +140,12 @@ export class PageCurl {
       last = started;
     // A sheet of paper comes to rest in about a fifth of a second. The old
     // stiffness (k = 150) spent a full second settling, which read as a laggy
-    // reader no matter how fast the page behind it had been rastered.
-    const stiffness = 1100,
+    // reader no matter how fast the page behind it had been rastered; k = 1100
+    // was still ~490 ms of animation on a phone. This settles in ~180 ms, and
+    // the page itself has already changed underneath it either way.
+    const stiffness = 2600,
       damping = 2 * Math.sqrt(stiffness),
-      maxMs = 620;
+      maxMs = 300;
     const step = (now) => {
       const dt = Math.min(0.032, (now - last) / 1000);
       last = now;
