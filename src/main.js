@@ -242,6 +242,20 @@ function toast(text) {
 function fail(error) {
   console.error(error);
   toast(error.message || "Something went wrong. Please try again.");
+  hideVeil();
+}
+// The veil is a shared element, so its label belongs to whoever raised it. It
+// is only ever raised for an import or for opening a book — never for a page
+// turn — and the text is always rewritten when it is raised, so a reader can
+// never see the previous import's sentence while a page is rasterising.
+let veilText = "Preparing your pages…";
+function showVeil(text = veilText) {
+  veilText = text;
+  const label = $("#loading span:last-child");
+  if (label) label.textContent = veilText;
+  $("#loading").hidden = false;
+}
+function hideVeil() {
   $("#loading").hidden = true;
 }
 const run =
@@ -319,9 +333,7 @@ function scheduleSave(delay = null) {
   saveTimer = setTimeout(() => save().catch(fail), Math.max(0, delay));
 }
 async function importPDF(file, { open = true, picked = null } = {}) {
-  $("#loading").hidden = false;
-  $("#loading span:last-child").textContent =
-    `Reading ${file.name} on this device…`;
+  showVeil(`Reading ${file.name} on this device…`);
   try {
     const sourceData = await file.arrayBuffer();
     const hash = await store.fingerprint(sourceData);
@@ -388,7 +400,7 @@ async function importPDF(file, { open = true, picked = null } = {}) {
         : `${file.name} is ready for offline reading.`,
     );
   } finally {
-    $("#loading").hidden = true;
+    hideVeil();
   }
 }
 /**
@@ -440,8 +452,56 @@ async function offerRelink(b, error) {
     await renderHome();
   });
 }
+/**
+ * Replace a legacy inside-the-vault copy with a link to the original file. The
+ * copy is only dropped after the picked file hashes to the same document, and
+ * notes, highlights, bookmarks and the reading position live in `readingState`
+ * keyed by that hash, so nothing the reader made is touched. Cancelling, or
+ * picking the wrong file, changes nothing at all.
+ */
+async function linkStoredBook(record) {
+  if (!sources.canReference()) {
+    toast("This device has no file linking. Your books stay in the vault.");
+    return false;
+  }
+  if (record.sourceFormat !== "pdf") {
+    toast("Converted books keep their pages inside FlipVault.");
+    return false;
+  }
+  let picks;
+  try {
+    picks = await sources.pickBookFiles();
+  } catch {
+    toast("No file picker answered. Try again in a moment.");
+    return false;
+  }
+  if (!picks.length) return false;
+  const pick = picks[0];
+  const file = await sources.fileFor(pick);
+  const data = await file.arrayBuffer();
+  if ((await store.fingerprint(data)) !== record.pdfHash) {
+    toast("That is a different file. Nothing was changed.");
+    return false;
+  }
+  const reference = sources.referenceFrom(
+    pick.persisted === false ? null : pick,
+  );
+  if (sources.keepsCopy(reference)) {
+    toast("That file cannot be linked, so the vault copy stays.");
+    return false;
+  }
+  const updated = { ...record, source: reference };
+  delete updated.data;
+  await sources.rememberSource(record.pdfHash, reference, pick);
+  await store.put("pdfFiles", updated);
+  if (book?.pdfHash === record.pdfHash) book = updated;
+  return true;
+}
 
 async function openBook(b) {
+  // Opening a book is the one place a veil is legitimate: parsing a 40 MB file
+  // really does take a moment.
+  showVeil("Preparing your pages…");
   // Resolve the file before anything is torn down: a book whose file has moved
   // must not leave the reader half-dismantled behind the relink dialog.
   let bytes;
@@ -449,6 +509,7 @@ async function openBook(b) {
     bytes = await sources.readBookBytes(b);
   } catch (error) {
     if (error instanceof sources.SourceUnavailable) {
+      hideVeil();
       await offerRelink(b, error);
       return;
     }
@@ -504,10 +565,19 @@ function isSpread() {
       (mode === "auto" && innerWidth > 1050 && innerHeight > 600))
   );
 }
-function fitSize() {
+function fitSize(n = page, aspectOverride = 0) {
   const stage = $("#stage"),
     spread = isSpread(),
-    aspect = cache.get(page)?.aspect || 0.737,
+    // Always measure a page from its own aspect ratio. Sizing every page from
+    // the one that happened to be open meant a prefetched neighbour was
+    // rasterised at the wrong height as soon as two pages differed by a
+    // fraction of a millimetre — and that bitmap was then thrown away the
+    // moment it landed, which is what flashed the loading veil mid-turn.
+    aspect =
+      aspectOverride ||
+      cache.get(n)?.aspect ||
+      cache.get(page)?.aspect ||
+      0.737,
     focused = document.body.classList.contains("focus-mode"),
     compact = innerWidth < 700;
   // In focus mode the toolbar and the thumbnail rail float above the page, so
@@ -539,9 +609,10 @@ function cached(n, scaleBoost = zoom) {
   if (!entry) return false;
   // `res` alone is not enough: a bitmap rastered for a short stage keeps its
   // scale ratio but has too few pixels once the stage grows. Reuse it only
-  // when it was rendered for (at least) the current layout height.
+  // when it was rendered for (at least) the height this page will get, judged
+  // with the same one-pixel tolerance the rasteriser uses.
   return (
-    entry.res >= renderTarget(scaleBoost) && entry.cssH >= fitSize().h - 0.5
+    entry.res >= renderTarget(scaleBoost) && entry.cssH >= fitSize(n).h - 1
   );
 }
 async function getPageCanvas(n, scaleBoost = zoom) {
@@ -549,14 +620,15 @@ async function getPageCanvas(n, scaleBoost = zoom) {
   const target = renderTarget(scaleBoost),
     key = n;
   const old = cache.get(key);
-  if (old && old.res >= target) return old;
+  if (old && old.res >= target && old.cssH >= fitSize(n).h - 1) return old;
   const pending = pageRenders.get(key);
   if (pending && pending.target >= target) return pending.promise;
   const activeDocument = pdf;
   const promise = (async () => {
     const p = await activeDocument.getPage(n),
       v = p.getViewport({ scale: 1 });
-    const size = fitSize();
+    // The target page's own shape decides how tall its raster must be.
+    const size = fitSize(n, v.width / v.height);
     const memory = navigator.deviceMemory || 4;
     // Enough headroom for a 3x raster of an A4 page, capped so that a single
     // page can never dwarf the device's GPU memory.
@@ -702,9 +774,13 @@ function prefetchNeighbours() {
   prefetchTimer = setTimeout(() => {
     const doc = pdf;
     if (!doc || document.hidden) return;
+    // Forward first: the next page is the one a reader is about to need, so it
+    // must never queue behind the page they just left.
     const order = [page + 1, page - 1];
     const step = () => {
       if (pdf !== doc) return;
+      // A turn, an active raster or a text extraction all outrank prefetching.
+      if (turning || pageRenders.size || textJobs) return setTimeout(step, 120);
       const n = order.shift();
       if (n === undefined) return;
       if (n < 1 || n > doc.numPages) return step();
@@ -712,8 +788,8 @@ function prefetchNeighbours() {
       getPageCanvas(n)
         .then((entry) => (entry ? composite(n) : null))
         .then(
-          () => setTimeout(step, 16),
-          () => setTimeout(step, 16),
+          () => setTimeout(step, 24),
+          () => setTimeout(step, 24),
         );
     };
     step();
@@ -770,6 +846,10 @@ function projectRects(overlay, rects, className, dataset) {
 // scale by devicePixelRatio internally. Handing it the device-scale viewport
 // stretches every span horizontally, which is why search hits and selections
 // used to appear away from the words they belonged to.
+// How many text extractions are in flight. Thumbnail work and prefetching wait
+// for this to drop to zero so they can never queue ahead of the page the reader
+// is looking at on the single-threaded PDF.js worker.
+let textJobs = 0;
 async function renderTextLayer(n, entry, container) {
   const token = (activeTextLayers.get(container) || 0) + 1;
   activeTextLayers.set(container, token);
@@ -780,6 +860,7 @@ async function renderTextLayer(n, entry, container) {
   const cssWidth = page?.clientWidth || entry.viewport.width;
   const cssScale = cssWidth / baseViewport.width || 1;
   container.style.setProperty("--scale-factor", cssScale);
+  textJobs += 1;
   try {
     const content = await entry.pdfPage.getTextContent({
       includeMarkedContent: true,
@@ -799,6 +880,8 @@ async function renderTextLayer(n, entry, container) {
   } catch (error) {
     if (activeTextLayers.get(container) === token) container.replaceChildren();
     console.warn("Page text layer unavailable", error);
+  } finally {
+    textJobs = Math.max(0, textJobs - 1);
   }
 }
 
@@ -1432,17 +1515,13 @@ document.addEventListener("pointerdown", (event) => {
 async function render() {
   if (!pdf) return;
   const token = ++renderToken;
-  // Only dim the stage when a page actually has to be rasterised; turning to
-  // an already rendered page must not flash the loading veil.
-  if (!cached(page)) $("#loading").hidden = false;
+  // A page turn never raises the veil. The only veil in the reader belongs to
+  // opening a book, and paintPages() drops it the instant a canvas is on
+  // screen — text extraction no longer keeps the reader dimmed.
   try {
     await paintPages(token);
   } catch (error) {
     if (token === renderToken) fail(error);
-  } finally {
-    // A superseded or failed render must never leave the veil covering the
-    // page: that veils intercepts every tap and looks like a frozen app.
-    if (token === renderToken) $("#loading").hidden = true;
   }
 }
 
@@ -1451,7 +1530,7 @@ async function paintPages(token) {
   if (token !== renderToken) return;
   const spread = isSpread();
   $("#bookSurface").classList.toggle("spread", spread);
-  const size = fitSize();
+  const size = fitSize(page, entry.aspect);
   $("#bookSurface").style.setProperty("--page-w", size.w + "px");
   $("#bookSurface").style.setProperty("--page-h", size.h + "px");
   $("#bookSurface").style.setProperty("--zoom", zoom);
@@ -1461,7 +1540,13 @@ async function paintPages(token) {
   c.height = entry.canvas.height;
   c.getContext("2d").drawImage(entry.canvas, 0, 0);
   $("#rightPage").dataset.page = page;
-  await renderTextLayer(page, entry, $("#textLayer"));
+  // The page is readable from this line on, so nothing below may keep a veil up.
+  hideVeil();
+  // Text extraction is deliberately not awaited: it runs on the PDF.js worker
+  // and used to hold the whole reader hostage for seconds on scanned books.
+  // renderTextLayer() repaints the search overlay itself when it finishes and
+  // is cancelled by its own token as soon as another page is shown.
+  renderTextLayer(page, entry, $("#textLayer")).catch(() => {});
   $("#leftPage").hidden = !spread;
   if (spread) {
     const leftNum = page > 1 ? page - 1 : Math.min(2, pdf.numPages);
@@ -1472,7 +1557,7 @@ async function paintPages(token) {
     lc.height = left.canvas.height;
     lc.getContext("2d").drawImage(left.canvas, 0, 0);
     renderPageClips($("#leftUI"), leftNum);
-    await renderTextLayer(leftNum, left, $("#leftTextLayer"));
+    renderTextLayer(leftNum, left, $("#leftTextLayer")).catch(() => {});
     $("#leftPage").dataset.page = leftNum;
   }
   renderPageClips($("#uiLayer"), page);
@@ -1630,7 +1715,15 @@ function renderTabs() {
   );
 }
 async function thumbnail(n) {
-  if (thumbs.has(n)) return thumbs.get(n);
+  if (thumbs.has(n)) {
+    const hit = thumbs.get(n);
+    // Re-insert so the oldest entry stays at the front of the Map: thumbnails
+    // are a convenience, a thousand-page book must not keep a thousand data
+    // URLs alive.
+    thumbs.delete(n);
+    thumbs.set(n, hit);
+    return hit;
+  }
   const p = await pdf.getPage(n),
     vp = p.getViewport({ scale: 0.13 }),
     c = document.createElement("canvas");
@@ -1639,7 +1732,40 @@ async function thumbnail(n) {
   await p.render({ canvasContext: c.getContext("2d"), viewport: vp }).promise;
   const url = c.toDataURL("image/webp", 0.65);
   thumbs.set(n, url);
+  while (thumbs.size > 240) thumbs.delete(thumbs.keys().next().value);
   return url;
+}
+// Thumbnails used to be rendered from the IntersectionObserver the moment the
+// strip existed, which meant a dozen 0.13-scale rasters were queued on the
+// PDF.js worker ahead of the text layer of the page the reader was on. They now
+// go through a single queue that yields to every turn, raster and extraction.
+const thumbQueue = [];
+let thumbRunning = false;
+function queueThumbnail(n) {
+  if (thumbs.has(n) || thumbQueue.includes(n)) return;
+  thumbQueue.push(n);
+  pumpThumbnails();
+}
+const after = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function pumpThumbnails() {
+  if (thumbRunning) return;
+  thumbRunning = true;
+  try {
+    while (thumbQueue.length) {
+      if (turning || pageRenders.size || textJobs) {
+        await after(150);
+        continue;
+      }
+      const n = thumbQueue.shift();
+      const img = $(`#filmstrip .thumb[data-page="${n}"] img`);
+      if (!img) continue; // scrolled out of the built strip
+      const url = await thumbnail(n).catch(() => null);
+      if (url && img.isConnected) img.src = url;
+      await after(20);
+    }
+  } finally {
+    thumbRunning = false;
+  }
 }
 let filmObserver;
 // The thumbnail strip follows the page you are on: whenever the page changes
@@ -1665,12 +1791,7 @@ function buildFilm() {
     (entries) => {
       for (const e of entries)
         if (e.isIntersecting) {
-          const n = +e.target.dataset.page;
-          thumbnail(n)
-            .then((url) => {
-              if (e.target.isConnected) e.target.querySelector("img").src = url;
-            })
-            .catch(() => {});
+          queueThumbnail(+e.target.dataset.page);
           filmObserver.unobserve(e.target);
         }
     },
@@ -1917,7 +2038,7 @@ async function renderHome() {
         .map((b) => bookCard(b, stateFor(b.pdfHash), book?.pdfHash))
         .join("")
     : `<button id="homeEmptyAdd" class="home-empty">${icon("plus")}<strong>Add your first book</strong><span>PDF, EPUB, MOBI/AZW, CBZ/CBR, DjVu, TXT or HTML — imported on this device.</span></button>`;
-  $("#homeEmptyAdd")?.addEventListener("click", () => $("#pdfFile").click());
+  $("#homeEmptyAdd")?.addEventListener("click", startBookImport);
   $$("[data-open]").forEach(
     (el) =>
       (el.onclick = run(async () => {
@@ -2593,9 +2714,25 @@ async function showVault() {
   await save();
   const supported = "showSaveFilePicker" in window;
   const persisted = await navigator.storage?.persisted?.();
+  // Books imported before linking existed still carry a full copy. They can be
+  // reclaimed in place, and the vault says so instead of hiding the cost.
+  const copied = (await store.all("pdfFiles")).filter(
+    (b) => b.data && b.sourceFormat === "pdf",
+  );
+  const copiedBytes = copied.reduce((n, b) => n + (b.data.byteLength || 0), 0);
+  const reclaim = copied.length
+    ? `<span class="menu-label">SPACE HELD BY BOOK COPIES</span>${copied
+        .map(
+          (b) =>
+            `<button class="option-card" data-link="${b.pdfHash}">${icon("folder-sync")}<span><strong>${esc(b.title)}</strong><small>${Math.max(1, Math.round((b.data.byteLength || 0) / 1024))} KB inside FlipVault · link the original to free it</small></span>${icon("arrow-up-right")}</button>`,
+        )
+        .join(
+          "",
+        )}<p class="fine-print">${Math.round(copiedBytes / 1024)} KB can be freed. A copy is only removed after the file you pick has been checked byte for byte, so notes, highlights and your page stay exactly where they are.</p>`
+    : "";
   dialog(
     "Your notes, for keeps.",
-    `<div class="vault-hero">${icon("shield-check")}<div><strong>Private by design. Backed up by you.</strong><p>Your books stay in this browser. A vault backup keeps your notes safe outside it.</p></div></div><div class="backup-status"><span class="status-dot"></span> Device storage ${persisted ? "protected against automatic eviction" : "active · browser may evict data"}</div><button id="downloadVault" class="option-card">${icon("download")}<span><strong>Download a vault backup</strong><small>All books’ notes, highlights & reading positions · .json</small></span>${icon("arrow-up-right")}</button><button id="restoreVault" class="option-card">${icon("folder-open")}<span><strong>Restore a backup</strong><small>Match notes to your PDFs, even after a browser reset</small></span>${icon("arrow-up-right")}</button>${supported ? `<button id="linkVault" class="option-card">${icon("folder-sync")}<span><strong>${vaultHandle ? "Relink" : "Link"} an auto-sync vault file</strong><small>Automatically write changes to a file on this device</small></span>${icon("arrow-up-right")}</button><button id="openLinkedVault" class="option-card">${icon("file-check")}<span><strong>Open an existing vault file</strong><small>Restore and continue syncing to it</small></span></button>` : '<div class="info-note">Your browser does not support direct file linking. Download a vault backup regularly, and restore it with the button above.</div>'}${store.isNative() ? `<button id="nativeAutoBackup" class="option-card">${icon("folder-sync")}<span><strong>${nativeVaultEnabled ? "Refresh" : "Enable"} Android auto-backup</strong><small>Writes notes to Documents / FlipVault on every change</small></span></button>` : ""}<p class="fine-print">Backups contain annotations, not the original PDFs. Keep your PDF files separately. Clearing all site data deletes browser storage and file permissions; select your backup and re-import your PDFs to recover. File linking must be reauthorized after reopening.</p>`,
+    `<div class="vault-hero">${icon("shield-check")}<div><strong>Private by design. Backed up by you.</strong><p>Your books stay in this browser. A vault backup keeps your notes safe outside it.</p></div></div><div class="backup-status"><span class="status-dot"></span> Device storage ${persisted ? "protected against automatic eviction" : "active · browser may evict data"}</div><button id="downloadVault" class="option-card">${icon("download")}<span><strong>Download a vault backup</strong><small>All books’ notes, highlights & reading positions · .json</small></span>${icon("arrow-up-right")}</button><button id="restoreVault" class="option-card">${icon("folder-open")}<span><strong>Restore a backup</strong><small>Match notes to your PDFs, even after a browser reset</small></span>${icon("arrow-up-right")}</button>${supported ? `<button id="linkVault" class="option-card">${icon("folder-sync")}<span><strong>${vaultHandle ? "Relink" : "Link"} an auto-sync vault file</strong><small>Automatically write changes to a file on this device</small></span>${icon("arrow-up-right")}</button><button id="openLinkedVault" class="option-card">${icon("file-check")}<span><strong>Open an existing vault file</strong><small>Restore and continue syncing to it</small></span></button>` : '<div class="info-note">Your browser does not support direct file linking. Download a vault backup regularly, and restore it with the button above.</div>'}${store.isNative() ? `<button id="nativeAutoBackup" class="option-card">${icon("folder-sync")}<span><strong>${nativeVaultEnabled ? "Refresh" : "Enable"} Android auto-backup</strong><small>Writes notes to Documents / FlipVault on every change</small></span></button>` : ""}${reclaim}<p class="fine-print">Backups contain annotations, not the original PDFs. Keep your PDF files separately. Clearing all site data deletes browser storage and file permissions; select your backup and re-import your PDFs to recover. File linking must be reauthorized after reopening.</p>`,
   );
   if (store.isNative())
     $("#nativeAutoBackup").onclick = run(async () => {
@@ -2613,6 +2750,16 @@ async function showVault() {
     toast("Backup downloaded. Keep it somewhere safe.");
   });
   $("#restoreVault").onclick = () => $("#vaultFile").click();
+  $$("[data-link]").forEach((el) => {
+    el.onclick = run(async () => {
+      const record = copied.find((b) => b.pdfHash === el.dataset.link);
+      if (!record) return;
+      if (!(await linkStoredBook(record))) return;
+      $("#dialog").close();
+      await renderHome();
+      toast("Copy removed. Your notes stayed.");
+    });
+  });
   if (supported) {
     $("#linkVault").onclick = run(async () => {
       try {
@@ -2660,7 +2807,20 @@ async function showVault() {
 async function exportPDF() {
   await save();
   toast("Preparing your annotated PDF…");
-  const out = await PDFDocument.load(book.data.slice(0));
+  // Linked books have no stored bytes: the original file is the only source of
+  // truth, and it may have been moved, renamed or had its permission revoked.
+  let bytes;
+  try {
+    bytes = await sources.readBookBytes(book);
+  } catch (error) {
+    if (error instanceof sources.SourceUnavailable) {
+      toast("Export needs the original file. Find it again to continue.");
+      await offerRelink(book, error).catch(() => {});
+      return;
+    }
+    throw error;
+  }
+  const out = await PDFDocument.load(bytes);
   for (const [n, items] of Object.entries(state.textHighlights || {})) {
     if (!items.length) continue;
     const p = out.getPage(+n - 1),
@@ -3549,28 +3709,49 @@ on("theme", () => toggleMenu("theme", showThemes));
 on("layout", () => toggleMenu("layout", showLayout));
 on("vault", showVault);
 on("export", () => toggleMenu("export", showExport));
-on("import", () =>
-  run(async () => {
-    // The platform picker hands back a durable reference, so the book keeps
-    // living wherever the reader saved it. Anything else falls back to the
-    // plain file input, which does have to store a copy.
-    if (!sources.canReference()) {
-      $("#pdfFile").click();
-      return;
-    }
-    let picks;
+/**
+ * The single import path behind every trigger: the reader's Import button, the
+ * home hero button and the empty shelf. The platform picker hands back durable
+ * references, so books keep living wherever the reader saved them; everything
+ * it hands back is imported, not just the first file. Only a platform that
+ * cannot produce a reference falls back to the plain file input, which has to
+ * store a copy.
+ */
+async function importFromPlatform() {
+  let picks;
+  try {
+    picks = await sources.pickBookFiles({ multiple: true });
+  } catch {
+    $("#pdfFile").click();
+    return;
+  }
+  if (!picks.length) return;
+  for (let i = 0; i < picks.length; i += 1) {
+    const pick = picks[i];
     try {
-      picks = await sources.pickBookFiles();
-    } catch {
-      $("#pdfFile").click();
-      return;
+      const file = await sources.fileFor(pick);
+      // A URI the platform refused to persist would be dead after a restart, so
+      // that single file is stored instead of linked.
+      await importPDF(file, {
+        picked: pick.persisted === false ? null : pick,
+        open: i === 0,
+      });
+    } catch (error) {
+      console.warn("Import failed", pick?.name, error);
+      toast(`${pick?.name || "That file"} could not be added.`);
     }
-    if (!picks.length) return;
-    const file = await sources.fileFor(picks[0]);
-    await importPDF(file, { picked: picks[0] });
-  })(),
-);
-$("#homeImport").onclick = () => $("#pdfFile").click();
+  }
+  if (picks.length > 1) await renderHome();
+}
+function startBookImport() {
+  if (!sources.canReference()) {
+    $("#pdfFile").click();
+    return;
+  }
+  run(importFromPlatform)();
+}
+on("import", startBookImport);
+$("#homeImport").onclick = startBookImport;
 $("#homeBackup").onclick = run(() => showVault());
 $("#crumbHome").onclick = run(() => showHome());
 $("#homeBrand").onclick = run(() => showHome());
@@ -3844,21 +4025,102 @@ async function init() {
     showTutorial(0);
   }
 
-  if (import.meta.env.PROD && !store.isNative() && "serviceWorker" in navigator)
-    navigator.serviceWorker
-      .register(import.meta.env.BASE_URL + "sw.js")
-      .catch(() => {});
+  if (import.meta.env.PROD && "serviceWorker" in navigator) {
+    // A native install is served from the APK's own assets and must never be
+    // shadowed by a service worker; a browser install is the opposite. Old
+    // native builds could leave a worker behind, so native cleans up after
+    // itself on every start (it is a no-op once nothing is registered).
+    if (store.isNative()) await clearNativeWebCaches();
+    else
+      navigator.serviceWorker
+        .register(import.meta.env.BASE_URL + "sw.js")
+        .catch(() => {});
+  }
   await installBackHandler();
   await listenForSharedDocuments().catch(() => {});
 }
 init().catch(fail);
 
+/**
+ * Unregister service workers and drop the app's own Cache Storage entries.
+ * IndexedDB — books, notes, highlights, reading positions — is deliberately
+ * untouched: this cleans the shell, never the library.
+ */
+async function clearNativeWebCaches() {
+  try {
+    const registrations = await navigator.serviceWorker.getRegistrations();
+    await Promise.all(
+      registrations.map((registration) =>
+        registration.unregister().catch(() => false),
+      ),
+    );
+    if (typeof caches === "undefined") return;
+    const names = await caches.keys();
+    await Promise.all(
+      names
+        .filter((name) => /^flipvault-/i.test(name))
+        .map((name) => caches.delete(name).catch(() => false)),
+    );
+  } catch {
+    /* a locked-down WebView simply has nothing to clean */
+  }
+}
 let hudTimer;
 function wakeHUD() {
   document.body.classList.remove("hud-idle");
   clearTimeout(hudTimer);
   hudTimer = setTimeout(() => document.body.classList.add("hud-idle"), 3500);
 }
-document.addEventListener("pointermove", wakeHUD, { passive: true });
-document.addEventListener("pointerdown", wakeHUD, { passive: true });
+// Only a deliberate, non-drag tap reveals the chrome. Waking on pointermove
+// meant every swipe that turned a page, every pan and every pinch flung the HUD
+// and the thumbnail strip back over the page the reader had just turned to —
+// the gesture that turns a page must leave the page alone.
+let hudPress = null;
+const HUD_TAP_SLOP = 8;
+const HUD_TAP_MS = 600;
+document.addEventListener(
+  "pointerdown",
+  (e) => {
+    if (!e.isPrimary) return;
+    hudPress = {
+      id: e.pointerId,
+      x: e.clientX,
+      y: e.clientY,
+      at: Date.now(),
+      drag: false,
+    };
+  },
+  { passive: true },
+);
+document.addEventListener(
+  "pointermove",
+  (e) => {
+    if (!hudPress || e.pointerId !== hudPress.id || hudPress.drag) return;
+    if (
+      Math.hypot(e.clientX - hudPress.x, e.clientY - hudPress.y) > HUD_TAP_SLOP
+    )
+      hudPress.drag = true;
+  },
+  { passive: true },
+);
+document.addEventListener(
+  "pointerup",
+  (e) => {
+    const press = hudPress;
+    hudPress = null;
+    if (!press || press.id !== e.pointerId) return;
+    // A drag, a pinch or a long press is navigation, not a request for chrome.
+    if (press.drag || Date.now() - press.at > HUD_TAP_MS) return;
+    wakeHUD();
+  },
+  { passive: true },
+);
+document.addEventListener(
+  "pointercancel",
+  () => {
+    hudPress = null;
+  },
+  { passive: true },
+);
+document.addEventListener("keydown", wakeHUD);
 wakeHUD();

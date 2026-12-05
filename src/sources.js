@@ -49,9 +49,11 @@ const isReadable = (name) => READABLE.includes(extensionOf(name));
 /* ── references ──────────────────────────────────────────────────────────── */
 
 /**
- * Ask the platform for one book file. Resolves to
- * `[{ kind: "handle"|"uri", name, size, handle?, uri? }]`; an empty array means
- * the reader cancelled.
+ * Ask the platform for book files. Resolves to
+ * `[{ kind: "handle"|"uri", name, size, persisted, handle?, uri? }]`; an empty
+ * array means the reader cancelled. `persisted === false` means the platform
+ * could not promise the reference survives a restart, so callers must store a
+ * copy instead of linking to it.
  */
 export async function pickBookFiles({ multiple = false } = {}) {
   const plugin = nativePlugin();
@@ -62,6 +64,7 @@ export async function pickBookFiles({ multiple = false } = {}) {
       uri: file.uri,
       name: file.name || "Book.pdf",
       size: file.size || 0,
+      persisted: file.persisted !== false,
     }));
   }
   if (hasFilePicker()) {
@@ -95,6 +98,9 @@ export async function pickBookFiles({ multiple = false } = {}) {
         handle,
         name: file.name,
         size: file.size,
+        // File System Access handles survive a reload once permission is
+        // granted; Chrome reports whether that is possible at all.
+        persisted: true,
       });
     }
     return picked;
@@ -148,7 +154,9 @@ export async function fileFor(picked) {
  * enough to sit on the record.
  */
 export function referenceFrom(picked) {
-  if (!picked) return { kind: "stored" };
+  // A reference we could not make durable would be a broken book after the next
+  // restart, so it counts as "no reference" and the caller stores a copy.
+  if (!picked || picked.persisted === false) return { kind: "stored" };
   if (picked.kind === "handle")
     return { kind: "handle", name: picked.name || "" };
   if (picked.kind === "uri")

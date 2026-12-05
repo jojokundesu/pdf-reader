@@ -75,9 +75,14 @@ public class SourceFilesPlugin extends Plugin {
             uris.add(data.getData());
         }
         for (Uri uri : uris) {
-            // A persisted grant is what lets the reference survive a reboot.
-            persist(uri);
-            files.put(describe(uri));
+            // A persisted grant is what lets the reference survive a reboot, so
+            // every file says out loud whether it actually got one: the web
+            // layer keeps a copy for the ones that did not, rather than storing
+            // a URI that is dead after the next restart.
+            boolean persisted = persist(uri);
+            JSObject file = describe(uri);
+            file.put("persisted", persisted);
+            files.put(file);
         }
         response.put("files", files);
         call.resolve(response);
@@ -126,15 +131,7 @@ public class SourceFilesPlugin extends Plugin {
     public void persist(PluginCall call) {
         String raw = call.getString("uri");
         JSObject out = new JSObject();
-        boolean persisted = false;
-        if (raw != null) {
-            try {
-                persist(Uri.parse(raw));
-                persisted = true;
-            } catch (Exception error) {
-                Log.d(TAG, "persist failed: " + error.getMessage());
-            }
-        }
+        boolean persisted = raw != null && persist(Uri.parse(raw));
         out.put("persisted", persisted);
         call.resolve(out);
     }
@@ -158,14 +155,38 @@ public class SourceFilesPlugin extends Plugin {
         call.resolve();
     }
 
-    private void persist(Uri uri) {
+    /**
+     * Take a durable grant on a URI and report whether the system really holds
+     * one. {@code takePersistableUriPermission} throws when the provider never
+     * offered a persistable grant — swallowing that exception is what used to
+     * make a temporary URI look permanent, which cost the reader their book on
+     * the next launch. The persisted-permission list is the only authority.
+     */
+    private boolean persist(Uri uri) {
+        if (uri == null) return false;
         try {
             getContext()
                 .getContentResolver()
                 .takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
         } catch (SecurityException error) {
             Log.d(TAG, "Could not persist " + uri + ": " + error.getMessage());
+            return false;
         }
+        return holdsPersistedGrant(uri);
+    }
+
+    private boolean holdsPersistedGrant(Uri uri) {
+        try {
+            for (android.content.UriPermission permission : getContext()
+                .getContentResolver()
+                .getPersistedUriPermissions()) {
+                if (permission.isReadPermission() && permission.getUri().equals(uri)) return true;
+            }
+        } catch (Exception error) {
+            Log.d(TAG, "getPersistedUriPermissions failed: " + error.getMessage());
+        }
+        // No confirmed grant means no durable reference.
+        return false;
     }
 
     private JSObject describe(Uri uri) {
