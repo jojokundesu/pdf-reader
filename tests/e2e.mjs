@@ -986,12 +986,15 @@ try {
     { timeout: 30000 },
   );
   await p.waitForFunction(() => document.querySelector("#loading").hidden);
+  // The text layer arrives after the paint now, so wait for the words instead
+  // of for a layer that may still belong to the book before this one.
   await p.waitForFunction(
-    () => document.querySelectorAll("#textLayer span").length > 0,
-  );
-  assert.match(
-    await p.locator("#textLayer").textContent(),
-    /Open standards books/,
+    () =>
+      /Open standards books/.test(
+        document.querySelector("#textLayer").textContent,
+      ),
+    null,
+    { timeout: 20000 },
   );
   console.log(
     "PASS EPUB container, metadata, reading order and Unicode chapter conversion",
@@ -1009,11 +1012,12 @@ try {
   );
   await p.waitForFunction(() => document.querySelector("#loading").hidden);
   await p.waitForFunction(
-    () => document.querySelectorAll("#textLayer span").length > 0,
-  );
-  assert.match(
-    await p.locator("#textLayer").textContent(),
-    /HTML text is extracted/,
+    () =>
+      /HTML text is extracted/.test(
+        document.querySelector("#textLayer").textContent,
+      ),
+    null,
+    { timeout: 20000 },
   );
   assert.equal(await p.evaluate(() => window.__unsafeHtmlRan), undefined);
   console.log(
@@ -1170,14 +1174,25 @@ try {
   assert.equal(await p.locator("#focusSearch").isVisible(), true);
   assert.equal(await p.locator("#filmstrip").isVisible(), true);
   assert.equal(await p.locator("#selectText").count(), 0);
+  // Text extraction no longer blocks the paint, so the layer that is present
+  // for a moment after a page lands can still be the previous page's. Wait for
+  // this page's own layer, then for the word itself to be laid out.
   await p.waitForFunction(
-    () => document.querySelectorAll("#textLayer span").length > 0,
+    (n) => {
+      const layer = document.querySelector("#textLayer");
+      return (
+        layer.dataset.page === n && layer.querySelectorAll("span").length > 0
+      );
+    },
+    await p.locator("#pageInput").inputValue(),
+    { timeout: 20000 },
   );
-  const sampleTextBox = await p
+  const helloWord = p
     .locator("#textLayer span")
     .filter({ hasText: /Hello/ })
-    .first()
-    .boundingBox();
+    .first();
+  await helloWord.waitFor({ state: "visible", timeout: 20000 });
+  const sampleTextBox = await helloWord.boundingBox();
   assert.ok(
     sampleTextBox,
     "the imported PDF exposes a visible selectable text run",
