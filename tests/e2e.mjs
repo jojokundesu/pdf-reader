@@ -20,11 +20,24 @@ p.on("console", (m) => {
 const url = process.env.TEST_URL || "http://localhost:5173";
 const ready = () =>
   p.waitForFunction(
-    () =>
-      document.querySelector("#loading")?.hidden &&
-      document.querySelectorAll(".thumb").length > 0,
+    () => {
+      const home = document.body.classList.contains("at-home");
+      return (
+        document.querySelector("#loading")?.hidden &&
+        (home || document.querySelectorAll(".thumb").length > 0)
+      );
+    },
     { timeout: 30000 },
   );
+// Press and hold, exactly like a finger on a word: the reader selects the
+// word under the pointer and keeps the selection mode open for a drag.
+const holdAt = async (x, y, ms = 520) => {
+  await p.mouse.move(x, y);
+  await p.mouse.down();
+  await p.waitForTimeout(ms);
+};
+const selectedWords = async () =>
+  (await p.locator("#selectionCount").getAttribute("aria-label")) || "";
 const pageNum = (n) =>
   p.waitForFunction(
     (n) => document.querySelector("#pageInput").value === String(n),
@@ -51,7 +64,16 @@ try {
     timeout: 10000,
   });
   await p.waitForTimeout(150);
-  assert.equal(await p.locator(".thumb").count(), 12);
+  assert.equal(
+    await p.locator("body").evaluate((el) => el.classList.contains("at-home")),
+    true,
+    "a first launch lands on the library, not inside the reader",
+  );
+  assert.equal(await p.locator("#homeGrid .home-book").count(), 1);
+  await p
+    .locator("#homeContinueButton")
+    .waitFor({ state: "visible", timeout: 20000 });
+  assert.equal(await p.locator("#homeContinueButton").isVisible(), true);
   assert.equal(await p.locator("#dialog").isVisible(), true);
   assert.match(
     await p.locator("#dialog h2").textContent(),
@@ -64,11 +86,19 @@ try {
   await p.locator("#tutorialNext").click();
   assert.match(
     await p.locator("#dialog h2").textContent(),
-    /Settle in your way/,
+    /Keep what matters/,
   );
   await p.locator("#tutorialBack").click();
   await p.locator("#tutorialNext").click();
   await p.locator("#tutorialSkip").click();
+  await p
+    .locator("#homeContinueButton")
+    .waitFor({ state: "visible", timeout: 20000 });
+  await p.locator("#homeContinueButton").click();
+  await p.waitForFunction(() => !document.body.classList.contains("at-home"));
+  await ready();
+  await p.waitForFunction(() => document.querySelectorAll(".thumb").length === 12);
+  assert.equal(await p.locator(".thumb").count(), 12);
   await p.locator("#theme").click();
   assert.equal(await p.locator("#popover").isVisible(), true);
   await p.locator("#minimizePopover").click();
@@ -103,32 +133,47 @@ try {
     false,
   );
   await p.locator("#library").click();
-  await p.waitForSelector("#drawer:not([hidden])");
-  await p.locator("#minimizeDrawer").click();
-  assert.equal(await p.locator("#resumeDrawer").isVisible(), true);
-  await p.locator("#resumeDrawer").click();
-  await p.locator("#closeDrawer").click();
-  await p.locator("#more").click();
-  await p.locator("#referenceTool").click();
+  await p.waitForFunction(() => document.body.classList.contains("at-home"));
+  assert.equal(await p.locator("#homeGrid .home-book").count(), 1);
+  assert.equal(await p.locator("#homeContinue").isVisible(), true);
+  const homeProgress = await p
+    .locator("#homeContinue .home-progress span")
+    .evaluate((el) => el.style.width);
+  assert.match(homeProgress, /%$/);
+  await p
+    .locator("#homeContinueButton")
+    .waitFor({ state: "visible", timeout: 20000 });
+  await p.locator("#homeContinueButton").click();
+  await p.waitForFunction(() => !document.body.classList.contains("at-home"));
+  await ready();
+  await p.locator("#focusTools").click();
+  await p.locator("#toolReference").click();
   await p.waitForFunction(() => !document.querySelector("#reference").hidden);
   assert.equal(await p.locator("#referenceCanvas").isVisible(), true);
   await p.locator("#minimizeReference").click();
   assert.equal(await p.locator("#resumeReference").isVisible(), true);
   await p.locator("#resumeReference").click();
   assert.equal(await p.locator("#referenceCanvas").isVisible(), true);
+  const refBox = await p.locator("#reference").boundingBox();
+  assert.ok(
+    refBox && refBox.x >= 0 && refBox.y >= 0 && refBox.x + refBox.width <= 1440,
+    "the reference panel opens fully inside the window",
+  );
   await p.locator("#closeReference").click();
-  await p.locator("#more").click();
-  await p.locator("#focusTimer").click();
+  assert.equal(await p.locator("#reference").isVisible(), false);
+  await p.locator("#focusTools").click();
+  await p.locator("#toolTimer").click();
   assert.match(await p.locator("#sessionLabel").textContent(), /FOCUS/);
-  await p.locator("#more").click();
-  await p.locator("#focusTimer").click();
+  await p.locator("#focusTools").click();
+  await p.locator("#toolTimer").click();
   assert.doesNotMatch(await p.locator("#sessionLabel").textContent(), /FOCUS/);
   console.log(
     "PASS first-run tutorial, repeatable/minimizable overlays and settings menu",
   );
   console.log("PASS demo PDF and virtualized thumbnails");
   console.log("PASS production reader starts with the built-in sample book");
-  await p.locator("#nextSmall").click();
+  await p.locator("#pageInput").fill("2");
+  await p.locator("#pageInput").press("Enter");
   await pageNum(2);
   await p.locator("#layout").click();
   await p.locator('[data-mode="single"]').click();
@@ -150,40 +195,56 @@ try {
   await p.locator("#rtlToggle").uncheck();
   await p.locator('[data-mode="auto"]').click();
   await p.waitForTimeout(400);
-  await p.locator("#marker").click();
   let r = await p.locator("#rightPage").boundingBox();
   const pdfBefore = await p
     .locator("#pdfCanvas")
     .evaluate((c) => c.toDataURL());
-  await p.mouse.move(r.x + r.width * 0.2, r.y + r.height * 0.35);
-  await p.mouse.down();
-  await p.mouse.move(r.x + r.width * 0.7, r.y + r.height * 0.35, { steps: 15 });
+  assert.equal(await p.locator("#selectText").count(), 0, "no select mode button");
+  assert.equal(await p.locator("#prev, #next, #more").count(), 0);
+  await p.waitForFunction(
+    () => document.querySelectorAll("#textLayer span").length > 2,
+  );
+  const firstSpan = await p.locator("#textLayer span").first().boundingBox();
+  const lastSpan = await p.locator("#textLayer span").last().boundingBox();
+  assert.ok(firstSpan && lastSpan, "page text layer exposes selectable runs");
+  await holdAt(firstSpan.x + 2, firstSpan.y + firstSpan.height / 2);
+  assert.match(await selectedWords(), /^1 word selected$/, "holding selects one word");
+  await p.mouse.move(
+    lastSpan.x + lastSpan.width - 2,
+    lastSpan.y + lastSpan.height / 2,
+    { steps: 12 },
+  );
+  await p.waitForTimeout(150);
+  assert.doesNotMatch(
+    await selectedWords(),
+    /^1 word selected$/,
+    "dragging past the first word extends the selection word by word",
+  );
   await p.mouse.up();
+  await p.waitForFunction(
+    () => !document.querySelector("#selectionActions").hidden,
+  );
+  assert.ok(
+    (await p.locator("#selectionCount").getAttribute("title")).length > 3,
+    "dragging the page text produces a real selection",
+  );
+  assert.ok(
+    (await p.locator("#selectionLayer .selection-rect").count()) > 0,
+    "the selection is painted over the exact words",
+  );
+  await p.locator("#highlightSelection").click();
+  await p.waitForFunction(
+    () => document.querySelectorAll("#highlightLayer .text-highlight").length > 0,
+  );
   await p.waitForTimeout(600);
-  assert.equal((await state()).pageAnnotations[2].length, 1);
+  assert.equal((await state()).textHighlights[2].length, 1);
   assert.equal(
     await p.locator("#pdfCanvas").evaluate((c) => c.toDataURL()),
     pdfBefore,
   );
-  console.log("PASS independent marker layer and saved vector stroke");
-  await p.locator("#undo").click();
-  await p.waitForTimeout(500);
-  assert.equal((await state()).pageAnnotations[2].length, 0);
-  await p.locator("#redo").click();
-  await p.waitForTimeout(500);
-  assert.equal((await state()).pageAnnotations[2].length, 1);
-  console.log("PASS undo / redo");
-  await p.locator("#eraser").click();
-  await p.mouse.move(r.x + r.width * 0.45, r.y + r.height * 0.35);
-  await p.mouse.down();
-  await p.mouse.move(r.x + r.width * 0.5, r.y + r.height * 0.35, { steps: 5 });
-  await p.mouse.up();
-  assert.equal(
-    await p.locator("#pdfCanvas").evaluate((c) => c.toDataURL()),
-    pdfBefore,
+  console.log(
+    "PASS select-to-highlight keeps the PDF byte-identical and skips marker/eraser tools",
   );
-  await p.locator("#undo").click();
-  console.log("PASS precision eraser leaves PDF byte-identical");
   await p.locator("#addClip").click();
   await p.locator("#clipNote").fill("Important insight");
   await p.locator("#saveClip").click();
@@ -192,11 +253,30 @@ try {
   console.log("PASS paperclip and all-book edge tab");
   await p.reload();
   await ready();
+  assert.equal(
+    await p.evaluate(() => document.querySelector("#dialog").open),
+    false,
+    "the welcome tour never comes back after the first time it was dismissed",
+  );
+  await p.waitForFunction(
+    () => !document.body.classList.contains("at-home"),
+    null,
+    { timeout: 20000 },
+  );
+  assert.equal(
+    await p.evaluate(() => document.body.classList.contains("at-home")),
+    false,
+    "a WebView reload while reading resumes the same book instead of the library",
+  );
   await pageNum(2);
   assert.equal(await p.locator(".physical-clip").count(), 1);
-  assert.equal((await state()).pageAnnotations[2].length, 1);
-  console.log("PASS exact page, clips and ink restored after reload");
-  await p.locator("#searchTop").click();
+  assert.equal((await state()).textHighlights[2].length, 1);
+  assert.ok(
+    (await p.locator("#highlightLayer .text-highlight").count()) > 0,
+    "saved highlights are painted again after a reload",
+  );
+  console.log("PASS exact page, clips and highlights restored after reload");
+  await p.locator("#focusSearch").click();
   assert.equal(await p.locator("#readerSearch").isVisible(), true);
   await p.locator("#searchInput").fill("attention");
   await p.waitForFunction(() =>
@@ -209,13 +289,41 @@ try {
   );
   assert.ok(searchCount > 0);
   await p.waitForFunction(
-    () => CSS.highlights.get("flipvault-search-current")?.size > 0,
+    () => document.querySelector("#searchLayer .search-rect.current"),
+  );
+  const hitGeometry = await p.evaluate(() => {
+    const current = document.querySelector("#searchLayer .search-rect.current");
+    const walker = document.createTreeWalker(
+      document.querySelector("#textLayer"),
+      NodeFilter.SHOW_TEXT,
+    );
+    let node, range = null;
+    while ((node = walker.nextNode())) {
+      const index = node.nodeValue.toLowerCase().indexOf("attention");
+      if (index >= 0) {
+        range = document.createRange();
+        range.setStart(node, index);
+        range.setEnd(node, index + 9);
+        break;
+      }
+    }
+    if (!range) return null;
+    const box = current.getBoundingClientRect();
+    const word = range.getBoundingClientRect();
+    return {
+      dx: Math.abs(box.left + box.width / 2 - (word.left + word.width / 2)),
+      dy: Math.abs(box.top + box.height / 2 - (word.top + word.height / 2)),
+      widthRatio: box.width / word.width,
+    };
+  });
+  assert.ok(hitGeometry, "the current match is painted as a rectangle");
+  assert.ok(
+    hitGeometry.dx < 3 && hitGeometry.dy < 3,
+    `search highlight sits on the matched word (dx ${hitGeometry.dx.toFixed(1)}, dy ${hitGeometry.dy.toFixed(1)})`,
   );
   assert.ok(
-    await p.evaluate(
-      () => CSS.highlights.get("flipvault-search-current")?.size > 0,
-    ),
-    "the current exact text occurrence receives its own highlight",
+    hitGeometry.widthRatio > 0.8 && hitGeometry.widthRatio < 1.2,
+    "search highlight has the same width as the matched word",
   );
   if (searchCount > 1) {
     await p.locator("#nextSearchHit").click();
@@ -229,14 +337,228 @@ try {
     () => !document.querySelector("#selectionActions").hidden,
   );
   assert.match(
-    await p.evaluate(() => window.getSelection().toString()),
+    await p.locator("#selectionCount").getAttribute("title"),
     /^attention$/i,
   );
+  assert.ok(
+    (await p.locator("#selectionLayer .selection-rect").count()) > 0,
+    "a search hit becomes a real painted selection",
+  );
+  await p.locator("#meaningSelection").click();
+  await p.waitForFunction(
+    () => document.querySelector(".meaning-entry, .dialog-body .fine-print"),
+    null,
+    { timeout: 25000 },
+  );
+  assert.ok(
+    (await p.locator(".meaning-entry .meaning-pos").count()) > 0,
+    "Meaning resolves the selected word in the bundled offline dictionary",
+  );
+  assert.match(
+    await p.locator(".meaning-entry h3").first().textContent(),
+    /attention/i,
+  );
+  assert.ok(
+    (await p.locator("#dialog .fine-print").textContent()).includes(
+      "Offline WordNet",
+    ),
+    "the dictionary panel makes clear it is offline",
+  );
+  await p.locator("#closeMeaning").click();
   await p.locator("#clearSelection").click();
   assert.equal(await p.locator("#readerSearch").isVisible(), false);
   console.log(
     "PASS Drive-style full-document search, occurrence count, exact match highlighting and contextual actions",
   );
+  // --- the thumbnail strip follows the page you are on -------------------
+  await p.locator("#pageInput").fill("9");
+  await p.locator("#pageInput").press("Enter");
+  await pageNum(9);
+  await p.waitForFunction(
+    () =>
+      document.querySelector("#filmstrip .thumb.selected")?.dataset.page === "9",
+    null,
+    { timeout: 10000 },
+  );
+  await p.waitForTimeout(400);
+  assert.deepEqual(
+    await p.evaluate(() => {
+      const strip = document.querySelector("#filmstrip");
+      const thumb = strip.querySelector(".thumb.selected");
+      const s = strip.getBoundingClientRect(),
+        t = thumb.getBoundingClientRect();
+      return { page: thumb.dataset.page, visible: t.left >= s.left - 1 && t.right <= s.right + 1 };
+    }),
+    { page: "9", visible: true },
+    "the thumbnail strip highlights and shows the current page",
+  );
+  console.log("PASS thumbnails follow the page being read");
+
+  // --- dark reading themes ------------------------------------------------
+  await p.locator("#theme").click();
+  for (const id of ["cream", "mocha", "slate"])
+    assert.equal(await p.locator(`[data-theme="${id}"]`).count(), 1);
+  await p.locator('[data-theme="cream"]').click();
+  assert.equal(await p.locator("html").getAttribute("data-theme"), "cream");
+  assert.match(
+    await p.locator("#theme span").textContent(),
+    /Dark cream/,
+    "the toolbar shows the chosen theme",
+  );
+  const creamFilter = await p
+    .locator("#pdfCanvas")
+    .evaluate((c) => getComputedStyle(c).filter);
+  assert.match(creamFilter, /sepia/, "dark cream warms the rendered page");
+  await p.locator("#theme").click();
+  await p.locator('[data-theme="original"]').click();
+  console.log("PASS dark cream, mocha and slate themes apply to the page");
+
+  // --- reader artwork ----------------------------------------------------
+  await p.locator("#focusTools").click();
+  await p.locator("#toolBackground").click();
+  await p.waitForFunction(() => document.querySelector("#dialog")?.open);
+  assert.equal(
+    await p.locator("#backgroundGrid .background-tile").count(),
+    3,
+    "the reading room offers two built-in desks and no background",
+  );
+  // A desk that ships with the app is applied exactly like an upload.
+  await p.locator('[data-artwork="builtin-desk-oak"]').click();
+  await p.waitForFunction(
+    () =>
+      /\/assets\//.test(
+        document.documentElement.style.getPropertyValue("--reader-art"),
+      ),
+    null,
+    { timeout: 10000 },
+  );
+  assert.equal(
+    await p.evaluate(() => document.documentElement.dataset.readerArt),
+    "on",
+    "a built-in desk is painted behind the pages",
+  );
+  const artwork = (await p.evaluate(async () => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 1200;
+    canvas.height = 1800;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#16302a";
+    ctx.fillRect(0, 0, 1200, 1800);
+    ctx.fillStyle = "#d7e6b8";
+    for (let i = 0; i < 30; i++) ctx.fillRect(40 + i * 38, 500 + Math.sin(i) * 180, 14, 700);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += 0x8000)
+      binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    return btoa(binary);
+  }));
+  await p.locator("#artworkFile").setInputFiles({
+    name: "night-garden.png",
+    mimeType: "image/png",
+    buffer: Buffer.from(artwork, "base64"),
+  });
+  await p.waitForFunction(
+    () => document.querySelectorAll("#backgroundGrid .background-tile").length === 4,
+    null,
+    { timeout: 15000 },
+  );
+  assert.equal(
+    await p.evaluate(() => document.documentElement.dataset.readerArt),
+    "on",
+    "the chosen artwork is painted behind the pages",
+  );
+  assert.match(
+    await p.evaluate(() =>
+      document.documentElement.style.getPropertyValue("--reader-art"),
+    ),
+    /^url\("data:image\/jpeg/,
+    "the stored artwork is re-encoded before it is used",
+  );
+  assert.equal(
+    await p.evaluate(async () => {
+      const db = await new Promise((resolve) => {
+        const request = indexedDB.open("FlipVaultDB");
+        request.onsuccess = () => resolve(request.result);
+      });
+      return await new Promise((resolve) => {
+        const request = db
+          .transaction("settings")
+          .objectStore("settings")
+          .get("backgroundLibrary");
+        request.onsuccess = () => resolve(request.result?.images?.length || 0);
+      });
+    }),
+    1,
+    "artwork is stored on this device and survives a reload",
+  );
+  // Advanced: the picture can change on every launch, or stay put.
+  await p.locator("#artworkRotate").check();
+  await p.waitForFunction(
+    () =>
+      /greet you each time/.test(
+        document.querySelector("#toast").textContent || "",
+      ),
+    null,
+    { timeout: 10000 },
+  );
+  assert.equal(
+    await p.evaluate(async () => {
+      const db = await new Promise((resolve) => {
+        const request = indexedDB.open("FlipVaultDB");
+        request.onsuccess = () => resolve(request.result);
+      });
+      return await new Promise((resolve) => {
+        const request = db
+          .transaction("settings")
+          .objectStore("settings")
+          .get("backgroundLibrary");
+        request.onsuccess = () => resolve(request.result?.rotate === true);
+      });
+    }),
+    true,
+    "the rotate-on-open preference is stored",
+  );
+  await p.locator("#artworkRotate").uncheck();
+  await p.waitForFunction(
+    () => /will stay put/.test(document.querySelector("#toast").textContent || ""),
+    null,
+    { timeout: 10000 },
+  );
+  // An image too small for a full-screen background is refused.
+  const tiny = (await p.evaluate(async () => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 240;
+    canvas.height = 240;
+    canvas.getContext("2d").fillRect(0, 0, 240, 240);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += 0x8000)
+      binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    return btoa(binary);
+  }));
+  await p.locator("#artworkFile").setInputFiles({
+    name: "too-small.png",
+    mimeType: "image/png",
+    buffer: Buffer.from(tiny, "base64"),
+  });
+  await p.waitForFunction(
+    () => /at least 800/.test(document.querySelector("#toast").textContent || ""),
+    null,
+    { timeout: 10000 },
+  );
+  assert.equal(
+    await p.locator("#backgroundGrid .background-tile").count(),
+    4,
+    "an image with the wrong dimensions is refused",
+  );
+  await p.locator("#closeBackgrounds").click();
+  console.log(
+    "PASS reader artwork is validated, stored, and painted behind the pages",
+  );
+
+  // --- reading-data backup from the library ------------------------------
   await p.locator("#vault").click();
   const backupPromise = p.waitForEvent("download");
   await p.locator("#downloadVault").click();
@@ -258,7 +580,11 @@ try {
   console.log("PASS annotated PDF exports valid 12-page PDF");
   await p.locator("#vaultFile").setInputFiles(backupPath);
   await p.waitForTimeout(1200);
-  assert.equal((await state()).lastPage, 2);
+  assert.equal(
+    (await state()).lastPage,
+    9,
+    "restoring the backup returns to the page that was saved",
+  );
   console.log("PASS vault restore round trip");
   await p.setViewportSize({ width: 393, height: 830 });
   await p.waitForTimeout(600);
@@ -266,11 +592,14 @@ try {
     await p.evaluate(() => document.documentElement.scrollWidth),
     393,
   );
-  await p.locator("#hand").click();
+  await p.locator("#pageInput").fill("2");
+  await p.locator("#pageInput").press("Enter");
+  await pageNum(2);
+  await p.waitForTimeout(400);
   r = await p.locator("#rightPage").boundingBox();
   await p.mouse.move(r.x + r.width - 2, r.y + r.height * 0.85);
   await p.mouse.down();
-  await p.waitForTimeout(120);
+  await p.waitForTimeout(250);
   await p.mouse.move(r.x + r.width * 0.28, r.y + r.height * 0.8, { steps: 12 });
   assert.equal(
     await p.locator("#curlCanvas").evaluate((c) => getComputedStyle(c).display),
@@ -292,7 +621,8 @@ try {
   );
   await p.mouse.up();
   await pageNum(2);
-  await p.locator("#nextSmall").click();
+  await p.locator("#pageInput").fill("3");
+  await p.locator("#pageInput").press("Enter");
   await pageNum(3);
   console.log(
     "PASS right-to-left interior drag returns to the previous page without a rendering flash",
@@ -302,95 +632,153 @@ try {
     delay: 80,
   });
   await p.waitForTimeout(500);
-  assert.equal(await p.locator("#zoomValue").textContent(), "200%");
-  await p.locator("#zoomValue").click();
-  await p.waitForTimeout(450);
+  assert.equal(
+    await p.locator("#bookSurface").evaluate((el) => el.style.getPropertyValue("--zoom")),
+    "2",
+    "double-tap zooms in",
+  );
+  const readZoom = () =>
+    p
+      .locator("#bookSurface")
+      .evaluate((el) => Number(el.style.getPropertyValue("--zoom")));
   const cdp = await context.newCDPSession(p);
-  r = await p.locator("#rightPage").boundingBox();
-  const cx = r.x + r.width * 0.5,
-    cy = r.y + r.height * 0.5;
-  await cdp.send("Input.dispatchTouchEvent", {
-    type: "touchStart",
-    touchPoints: [
-      { x: cx - 30, y: cy, id: 1 },
-      { x: cx + 30, y: cy, id: 2 },
-    ],
-  });
-  await cdp.send("Input.dispatchTouchEvent", {
-    type: "touchMove",
-    touchPoints: [
-      { x: cx - 60, y: cy, id: 1 },
-      { x: cx + 60, y: cy, id: 2 },
-    ],
-  });
-  await cdp.send("Input.dispatchTouchEvent", {
-    type: "touchEnd",
-    touchPoints: [],
-  });
+  const center = await p.evaluate(() => ({
+    x: innerWidth / 2,
+    y: innerHeight / 2,
+  }));
+  const pinch = async (from, to) => {
+    const cx = center.x,
+      cy = center.y;
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchStart",
+      touchPoints: [
+        { x: cx - from, y: cy, id: 1 },
+        { x: cx + from, y: cy, id: 2 },
+      ],
+    });
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchMove",
+      touchPoints: [
+        { x: cx - to, y: cy, id: 1 },
+        { x: cx + to, y: cy, id: 2 },
+      ],
+    });
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await p.waitForTimeout(500);
+  };
+  await pinch(30, 60);
+  assert.ok(
+    (await readZoom()) > 2,
+    "pinching zooms in without zoom buttons",
+  );
+  await p.mouse.dblclick(center.x, center.y, { delay: 80 });
   await p.waitForTimeout(500);
-  assert.equal(await p.locator("#zoomValue").textContent(), "200%");
-  await p.locator("#zoomValue").click();
-  await p.waitForTimeout(450);
-  console.log("PASS double-tap and multi-touch pinch zoom");
+  assert.equal(await readZoom(), 1, "double-tapping again returns the page to fit");
+  console.log("PASS double-tap and multi-touch pinch zoom without zoom buttons");
   await p.locator("#focus").click();
   assert.equal(await p.locator("#exitFocus").isVisible(), true);
   assert.equal(await p.locator("#focusTools").isVisible(), true);
   await p.locator("#focusTools").click();
   assert.equal(await p.locator("#focusPanel").isVisible(), true);
   assert.equal(await p.locator("#focusTools svg").count(), 1);
-  assert.equal(await p.locator('[data-focus="bookmark"] svg').count(), 1);
+  assert.equal(await p.locator("#toolBookmark svg").count(), 1);
   for (const id of [
-    "hand",
-    "selectText",
-    "marker",
-    "eraser",
-    "bookmark",
-    "page",
-    "zoom-in",
-    "zoom-out",
-    "sound",
-    "search",
-    "more",
-    "tutorial",
+    "toolLayout",
+    "toolTheme",
+    "toolBackground",
+    "toolFilmstrip",
+    "toolGoToPage",
+    "toolBookmark",
+    "toolReference",
+    "toolSound",
+    "toolTimer",
+    "toolGuide",
+    "toolTour",
+    "toolHome",
   ])
     assert.equal(
-      await p.locator(`[data-focus="${id}"]`).count(),
+      await p.locator(`#${id}`).count(),
       1,
-      `missing focus action ${id}`,
+      `missing reader tool ${id}`,
     );
-  assert.equal(await p.locator("#focusFilmstrip").count(), 1);
-  assert.equal(await p.locator('[data-focus="selectText"]').count(), 1);
-  await p.locator('[data-focus="bookmark"]').click();
+  assert.equal(await p.locator('[data-focus="selectText"]').count(), 0);
+  const openFocusTools = async () => {
+    if (await p.locator("#focusPanel").isVisible()) return;
+    await p.locator("#focusTools").click();
+    await p.waitForFunction(
+      () => document.querySelector("#focusPanel").hidden === false,
+    );
+  };
+  await p.locator("#toolBookmark").click();
   assert.equal(await p.locator("#dialog").isVisible(), true);
   assert.equal(await p.locator("#clipNote").count(), 1);
   await p.locator("#closeDialog").click();
-  await p.locator('[data-focus="marker"]').click();
-  assert.equal(await p.locator("#studio").isVisible(), true);
-  await p.locator('[data-focus="eraser"]').click();
-  assert.equal(await p.locator("#studio").isVisible(), true);
-  await p.locator('[data-focus="selectText"]').click();
+  const findWord = () =>
+    p.evaluate(() => {
+      const blocked = [
+        ...document.querySelectorAll("#highlightLayer .text-highlight"),
+      ].map((el) => el.getBoundingClientRect());
+      const overlaps = (r) =>
+        blocked.some(
+          (b) =>
+            r.left < b.right &&
+            r.right > b.left &&
+            r.top < b.bottom &&
+            r.bottom > b.top,
+        );
+      let widest = null;
+      for (const span of document.querySelectorAll("#textLayer span")) {
+        const rect = span.getBoundingClientRect();
+        if (rect.width < 8 || rect.height < 2) continue;
+        if (rect.bottom < 8 || rect.top > innerHeight - 8) continue;
+        if (overlaps(rect)) continue;
+        if (!widest || rect.width > widest.width)
+          widest = { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+      }
+      return widest;
+    });
+  // The text layer is rebuilt asynchronously, so wait for both the raster and
+  // the selectable spans before tapping a word.
   await p.waitForFunction(
-    () => document.querySelectorAll("#textLayer span").length > 0,
+    () => {
+      const loading = document.querySelector("#loading");
+      if (loading && !loading.hidden) return false;
+      return [...document.querySelectorAll("#textLayer span")].some((span) => {
+        const rect = span.getBoundingClientRect();
+        return (
+          rect.width >= 8 &&
+          rect.height >= 2 &&
+          rect.bottom > 8 &&
+          rect.top < innerHeight - 8
+        );
+      });
+    },
+    null,
+    { timeout: 20000 },
   );
-  assert.equal(
-    await p.locator("#selectText").getAttribute("aria-pressed"),
-    "true",
-  );
-  const copiedPassage = await p.evaluate(() => {
-    const span = [...document.querySelectorAll("#textLayer span")].find(
-      (node) => node.textContent.trim().length > 3,
-    );
-    const range = document.createRange();
-    range.selectNodeContents(span);
-    const selection = window.getSelection();
-    selection.removeAllRanges();
-    selection.addRange(range);
-    return selection.toString();
-  });
-  await p.waitForFunction(
-    () => !document.querySelector("#selectionActions").hidden,
-  );
-  assert.ok(copiedPassage.length > 3);
+  let selected = false;
+  for (let attempt = 0; attempt < 3 && !selected; attempt++) {
+    const box = await findWord();
+    if (!box) {
+      await p.waitForTimeout(250);
+      continue;
+    }
+    await holdAt(box.x + box.width / 2, box.y + box.height / 2);
+    await p.mouse.up();
+    selected = await p
+      .waitForFunction(
+        () => !document.querySelector("#selectionActions").hidden,
+        null,
+        { timeout: 3000 },
+      )
+      .then(() => true)
+      .catch(() => false);
+  }
+  assert.ok(selected, "holding a word opens the selection bar");
+  const copiedPassage = await p
+    .locator("#selectionCount")
+    .getAttribute("title");
+  assert.ok(copiedPassage.length > 0, "holding a word selects it");
   await p.evaluate(() => {
     window.__copiedSelection = "";
     Object.defineProperty(navigator, "clipboard", {
@@ -401,9 +789,24 @@ try {
         },
       },
     });
+    // The reader falls back to execCommand("copy") when the clipboard API is
+    // refused, so catch that path as well.
+    document.addEventListener(
+      "copy",
+      () => {
+        window.__copiedSelection = String(document.getSelection());
+      },
+      true,
+    );
   });
   await p.locator("#copySelection").click();
-  assert.equal(await p.evaluate(() => window.__copiedSelection), copiedPassage);
+  const clipboardText = await p
+    .waitForFunction(() => window.__copiedSelection || null, null, {
+      timeout: 8000,
+    })
+    .then((handle) => handle.jsonValue())
+    .catch(() => "");
+  assert.equal(clipboardText, copiedPassage, "Copy puts the selection on the clipboard");
   await p.evaluate(() => {
     window.__sharedSelection = null;
     navigator.share = async (payload) => {
@@ -412,7 +815,13 @@ try {
   });
   await p.locator("#moreSelection").click();
   await p.locator("#shareSelection").click();
-  assert.equal(await p.evaluate(() => window.__sharedSelection), copiedPassage);
+  const sharedText = await p
+    .waitForFunction(() => window.__sharedSelection || null, null, {
+      timeout: 8000,
+    })
+    .then((handle) => handle.jsonValue())
+    .catch(() => "");
+  assert.equal(sharedText, copiedPassage, "Share hands the selection to Android");
   await p.evaluate(() => {
     window.__translatedUrl = "";
     window.open = (url) => (window.__translatedUrl = url);
@@ -429,46 +838,60 @@ try {
   assert.match(await p.locator(".selected-quote").textContent(), /.+/);
   await p.locator("#clipNote").fill("Comment anchored to this passage");
   await p.locator("#saveClip").click();
-  await p.waitForFunction(async () => {
-    const db = await new Promise((resolve) => {
-      const request = indexedDB.open("FlipVaultDB");
-      request.onsuccess = () => resolve(request.result);
+  // Playwright does not await async waitForFunction predicates, so poll the
+  // database from Node instead of trusting a promise-returning predicate.
+  for (let i = 0; ; i++) {
+    const saved = await p.evaluate(async () => {
+      const db = await new Promise((resolve) => {
+        const request = indexedDB.open("FlipVaultDB");
+        request.onsuccess = () => resolve(request.result);
+      });
+      const rows = await new Promise((resolve) => {
+        const request = db
+          .transaction("readingState")
+          .objectStore("readingState")
+          .getAll();
+        request.onsuccess = () => resolve(request.result);
+      });
+      return rows.some((item) =>
+        (item.paperclips || []).some(
+          (clip) =>
+            clip.quote && clip.note === "Comment anchored to this passage",
+        ),
+      );
     });
-    return await new Promise((resolve) => {
-      const request = db
-        .transaction("readingState")
-        .objectStore("readingState")
-        .getAll();
-      request.onsuccess = () =>
-        resolve(
-          request.result.some((item) =>
-            item.paperclips.some(
-              (clip) =>
-                clip.quote && clip.note === "Comment anchored to this passage",
-            ),
-          ),
-        );
-    });
-  });
+    if (saved) break;
+    if (i > 60) throw new Error("the anchored comment was never saved");
+    await p.waitForTimeout(100);
+  }
   await p.locator("#moreSelection").click();
   await p.locator("#selectAllSelection").click();
   assert.ok(
-    (await p.evaluate(() => window.getSelection().toString().length)) >
+    (await p.locator("#selectionCount").getAttribute("title")).length >
       copiedPassage.length,
     "Select all selects the readable text on the visible page",
   );
-  await p.locator('[data-focus="selectText"]').click();
-  assert.equal(
-    await p.locator("#selectText").getAttribute("aria-pressed"),
-    "false",
+  assert.ok(
+    (await p.locator("#selectionLayer .selection-rect").count()) > 1,
+    "Select all paints the whole page of text",
   );
-  await p.locator("#focusFilmstrip").click();
+  await p.locator("#clearSelection").click();
+  await openFocusTools();
+  assert.equal(
+    await p.locator("#toolFilmstrip").getAttribute("aria-pressed"),
+    "true",
+    "the tools panel reports that thumbnails are showing",
+  );
+  await p.locator("#toolFilmstrip").click();
   assert.equal(
     await p
       .locator("body")
       .evaluate((el) => el.classList.contains("focus-filmstrip")),
-    true,
+    false,
+    "the thumbnail toggle hides the strip",
   );
+  assert.equal(await p.locator("#toolFilmstrip").getAttribute("aria-pressed"), "false");
+  await p.locator("#toolFilmstrip").click();
   assert.equal(await p.locator("#filmstrip").isVisible(), true);
   await p.locator("#minimizeFocusTools").click();
   assert.equal(await p.locator("#focusPanel").isVisible(), false);
@@ -491,7 +914,6 @@ try {
     { timeout: 30000 },
   );
   await p.waitForFunction(() => document.querySelector("#loading").hidden);
-  await p.locator("#selectText").click();
   await p.waitForFunction(
     () => document.querySelectorAll("#textLayer span").length > 0,
   );
@@ -519,8 +941,7 @@ try {
     endTextBox && endTextBox.x + endTextBox.width > textBox.x + textBox.width,
     "selection layer follows the sentence's reading order",
   );
-  await p.mouse.move(textBox.x + 1, textBox.y + textBox.height / 2);
-  await p.mouse.down();
+  await holdAt(textBox.x + 1, textBox.y + textBox.height / 2);
   await p.mouse.move(
     endTextBox.x + endTextBox.width - 1,
     endTextBox.y + endTextBox.height / 2,
@@ -528,10 +949,13 @@ try {
   );
   await p.mouse.up();
   assert.ok(
-    (await p.evaluate(() => window.getSelection().toString())).length > 1,
+    (await p.locator("#selectionCount").getAttribute("title")).length > 1,
     "drag selection returns page text",
   );
-  await p.locator("#selectText").click();
+  assert.ok(
+    (await p.locator("#selectionLayer .selection-rect").count()) > 0,
+    "drag selection paints overlay rectangles",
+  );
   console.log(
     "PASS reflowed multilingual text and accurate drag-to-select page overlays",
   );
@@ -562,7 +986,6 @@ try {
     { timeout: 30000 },
   );
   await p.waitForFunction(() => document.querySelector("#loading").hidden);
-  await p.locator("#selectText").click();
   await p.waitForFunction(
     () => document.querySelectorAll("#textLayer span").length > 0,
   );
@@ -570,7 +993,6 @@ try {
     await p.locator("#textLayer").textContent(),
     /Open standards books/,
   );
-  await p.locator("#selectText").click();
   console.log(
     "PASS EPUB container, metadata, reading order and Unicode chapter conversion",
   );
@@ -586,7 +1008,6 @@ try {
     { timeout: 30000 },
   );
   await p.waitForFunction(() => document.querySelector("#loading").hidden);
-  await p.locator("#selectText").click();
   await p.waitForFunction(
     () => document.querySelectorAll("#textLayer span").length > 0,
   );
@@ -595,7 +1016,6 @@ try {
     /HTML text is extracted/,
   );
   assert.equal(await p.evaluate(() => window.__unsafeHtmlRan), undefined);
-  await p.locator("#selectText").click();
   console.log(
     "PASS safe HTML text import strips executable content and retains headings",
   );
@@ -707,7 +1127,31 @@ try {
     "PASS source-based reading state fingerprint stays stable across re-import",
   );
 
+  // Leave the app on the shelf, then relaunch. (A reload straight out of the
+  // reader deliberately resumes that book, so the library has to be the last
+  // screen for this to be a launch-at-the-shelf check.)
+  if (await p.locator("#library").isVisible().catch(() => false)) {
+    await p.locator("#library").click();
+  } else {
+    if (await p.locator("#focusPanel").isHidden())
+      await p.locator("#focusTools").click();
+    await p.waitForFunction(() => !document.querySelector("#focusPanel").hidden);
+    await p.locator("#toolHome").click();
+  }
+  await p.waitForFunction(() => document.body.classList.contains("at-home"));
   await p.reload();
+  await ready();
+  assert.equal(
+    await p.evaluate(() => document.body.classList.contains("at-home")),
+    true,
+    "a fresh launch opens the library home screen",
+  );
+  assert.equal(await p.locator("#homeGrid .home-book").count() > 0, true);
+  await p
+    .locator("#homeContinueButton")
+    .waitFor({ state: "visible", timeout: 20000 });
+  await p.locator("#homeContinueButton").click();
+  await p.waitForFunction(() => !document.body.classList.contains("at-home"));
   await ready();
   assert.equal(
     await p
@@ -725,11 +1169,7 @@ try {
   );
   assert.equal(await p.locator("#focusSearch").isVisible(), true);
   assert.equal(await p.locator("#filmstrip").isVisible(), true);
-  assert.equal(
-    await p.locator("#selectText").getAttribute("aria-pressed"),
-    "false",
-  );
-  await p.locator("#selectText").click();
+  assert.equal(await p.locator("#selectText").count(), 0);
   await p.waitForFunction(
     () => document.querySelectorAll("#textLayer span").length > 0,
   );
@@ -742,33 +1182,18 @@ try {
     sampleTextBox,
     "the imported PDF exposes a visible selectable text run",
   );
-  await p.locator("#selectText").click();
-  await p.evaluate(
-    ({ x, y }) => {
-      document.querySelector("#pdfCanvas").dispatchEvent(
-        new MouseEvent("contextmenu", {
-          bubbles: true,
-          cancelable: true,
-          clientX: x,
-          clientY: y,
-        }),
-      );
-    },
-    {
-      x: sampleTextBox.x + sampleTextBox.width / 2,
-      y: sampleTextBox.y + sampleTextBox.height / 2,
-    },
+  // A phone reader selects with a plain press and hold — no mode to switch on.
+  await holdAt(
+    sampleTextBox.x + sampleTextBox.width / 2,
+    sampleTextBox.y + sampleTextBox.height / 2,
   );
-  await p.waitForFunction(
-    () =>
-      document.querySelector("#selectText").getAttribute("aria-pressed") ===
-      "true",
-  );
+  await p.mouse.up();
   await p.waitForFunction(
     () => !document.querySelector("#selectionActions").hidden,
   );
+  assert.match(await selectedWords(), /word/);
   assert.ok(
-    (await p.evaluate(() => window.getSelection().toString())).length > 0,
+    (await p.locator("#selectionCount").getAttribute("title")).length > 0,
   );
   await p.screenshot({ path: "test-results/mobile-final.png" });
   assert.deepEqual(errors, []);
@@ -778,8 +1203,20 @@ try {
     await context.setOffline(true);
     await p.reload();
     await ready();
+    // An offline reload resumes the book it was reading; if the shelf shows
+    // first, the continue card opens the same book.
+    if (await p.evaluate(() => document.body.classList.contains("at-home"))) {
+      await p
+        .locator("#homeContinueButton")
+        .waitFor({ state: "visible", timeout: 20000 });
+      await p.locator("#homeContinueButton").click();
+    }
+    await p.waitForFunction(
+      () => document.querySelector("#bookTitle").textContent === "hindi-notes",
+      null,
+      { timeout: 30000 },
+    );
     assert.equal(await p.locator("#pageInput").inputValue(), "1");
-    assert.equal(await p.locator("#bookTitle").textContent(), "hindi-notes");
     console.log("PASS offline app reload and last-imported book restoration");
   }
 } finally {
