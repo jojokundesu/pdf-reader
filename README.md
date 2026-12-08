@@ -36,6 +36,16 @@ Releases are published from the `main` branch. Each one is signed with a permane
 
 Older preview builds were signed with temporary debug keys. Android cannot update those in place: uninstall one of them once, install the release above, then restore your vault and re-import your PDFs. Do that only after exporting a backup. Details are in [docs/android-signing.md](docs/android-signing.md).
 
+## 1.8.2 · cold-return release
+
+Everything below was recorded on a 4 GB Android phone after the app had been in the background for hours:
+
+- **Opening a book from Home** could hang forever when the previous document's worker had been suspended: closing it waited for a reply that never came. Closing is now bounded, a silent worker is terminated, and the loading veil covers the shelf so a tap always shows feedback.
+- **A stalled worker heals itself** on return: 1.8 s probe, terminate, reopen on the same page.
+- **Linked PDFs are read in windows** (`readRange` + `PDFDataRangeTransport`, `disableAutoFetch`/`disableStream`), never fetched whole, and importing no longer reads the file twice.
+- **Memory**: 8 MP page cap on 4 GB devices, 1200 px fold sheets, canvases and decoded page data released on eviction and when leaving the reader.
+- **Shelf fixes**: paperclips/search on a cold start, vault restore with no book open, removing the last-read book, the rail's active room, and 0% for "Not started".
+
 ## 1.8.1 · tap-to-import release
 
 Three reports from a phone, each reproduced in the branch before it was fixed:

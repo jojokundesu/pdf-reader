@@ -1,5 +1,10 @@
 import { Capacitor } from "@capacitor/core";
 import * as store from "./storage.js";
+import {
+  RANGE_CHUNK,
+  RangeUnavailable,
+  createRangeReader,
+} from "./range-source.js";
 
 /**
  * Book sources.
@@ -126,6 +131,11 @@ export async function pickBookFiles({ multiple = false } = {}) {
     }
     return picked;
   }
+  // A native install always has a picker. Reaching here means the plugin never
+  // registered — a broken build, not a cancelled pick — and returning an empty
+  // list would turn that into a tap that does nothing at all. The caller falls
+  // back to the WebView's own file chooser when this throws.
+  if (isNative()) throw new Error("The Android file picker is unavailable.");
   return [];
 }
 
@@ -213,12 +223,153 @@ export async function forgetSource(pdfHash) {
     ?.source;
   if (reference?.kind === "uri") {
     const plugin = (await pluginBox())?.plugin;
-    if (plugin)
-      await plugin.release({ uri: reference.uri }).catch(() => {});
+    if (plugin) await plugin.release({ uri: reference.uri }).catch(() => {});
   }
 }
 
 /* ── reading ─────────────────────────────────────────────────────────────── */
+
+/**
+ * A catalog record (`{ source }`) and a bare reference from the picker
+ * (`{ kind, uri }`) are both things to read from; this accepts either.
+ */
+const referenceOf = (record) =>
+  record?.source ?? (record?.kind ? record : null);
+
+const decodeBase64 = (data) => {
+  if (!data) return new Uint8Array(0);
+  const binary = atob(data);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i);
+  return out;
+};
+
+/**
+ * One random-access read from a linked book.
+ *
+ * On Android this is the plugin's `readRange`, which opens the provider's file
+ * descriptor and reads straight from the original — no `fetch`, no blob, no
+ * copy of a 100 MB PDF in WebView memory, and no chance of a `content://` URI
+ * being mangled into a read-only http path on the way. File System Access
+ * handles slice the `File` the browser already keeps.
+ */
+export async function readRange(record, offset, length) {
+  const reference = referenceOf(record);
+  if (reference?.kind === "handle") {
+    const handle = record?.pdfHash ? await handleFor(record.pdfHash) : null;
+    if (!handle) throw new RangeUnavailable("no-handle");
+    try {
+      const file = await handle.getFile();
+      return new Uint8Array(
+        await file.slice(offset, offset + length).arrayBuffer(),
+      );
+    } catch (error) {
+      if (error instanceof SourceUnavailable) throw error;
+      throw new SourceUnavailable("missing");
+    }
+  }
+  if (reference?.kind === "uri") {
+    const plugin = (await pluginBox())?.plugin;
+    if (!plugin?.readRange) throw new RangeUnavailable("no-range");
+    try {
+      const out = await plugin.readRange({
+        uri: reference.uri,
+        offset,
+        length,
+      });
+      return decodeBase64(out?.data);
+    } catch (error) {
+      const reason = String(error?.message || error);
+      if (/seek|range|unsupported/i.test(reason))
+        throw new RangeUnavailable("unseekable");
+      throw new SourceUnavailable("missing");
+    }
+  }
+  throw new SourceUnavailable("unsupported");
+}
+
+/** How big a linked file is, without reading a byte of it. */
+export async function sourceSize(record) {
+  const reference = referenceOf(record);
+  if (keepsCopy(reference)) return record?.data?.byteLength || 0;
+  if (reference.kind === "handle") {
+    const handle = record?.pdfHash ? await handleFor(record.pdfHash) : null;
+    if (!handle) throw new SourceUnavailable("missing");
+    try {
+      return (await handle.getFile()).size;
+    } catch {
+      throw new SourceUnavailable("missing");
+    }
+  }
+  if (reference.kind === "uri") {
+    const plugin = (await pluginBox())?.plugin;
+    if (!plugin?.stat) throw new RangeUnavailable("no-stat");
+    const info = await plugin.stat({ uri: reference.uri }).catch(() => null);
+    if (!info?.exists) throw new SourceUnavailable("missing");
+    return info.size || 0;
+  }
+  throw new SourceUnavailable("unsupported");
+}
+
+/**
+ * Can this book be read in place, a window at a time? `size` is the file's
+ * length when it can, so callers do not have to ask twice.
+ */
+export async function rangeInfo(record) {
+  const reference = referenceOf(record);
+  if (!reference || keepsCopy(reference)) return null;
+  if (reference.kind === "uri") {
+    const plugin = (await pluginBox())?.plugin;
+    if (!plugin?.readRange) return null;
+  }
+  try {
+    const size = await sourceSize(record);
+    if (!(size > 0)) return null;
+    return { size };
+  } catch {
+    return null;
+  }
+}
+
+/** A reader over the original file: `.read`, `.bytes`, `.abort`. */
+export async function rangeReader(record, { chunk = RANGE_CHUNK } = {}) {
+  const info = await rangeInfo(record);
+  if (!info) throw new RangeUnavailable("no-range");
+  return createRangeReader({
+    size: info.size,
+    chunk,
+    read: (offset, length) => readRange(record, offset, length),
+  });
+}
+
+/**
+ * A book's bytes without `Capacitor.convertFileSrc`.
+ *
+ * Linked files are read a chunk at a time and assembled here, so the peak cost
+ * is one chunk plus the finished buffer instead of a response, a blob and an
+ * array buffer all alive at once.
+ */
+async function readLinkedBytes(record) {
+  const reader = await rangeReader(record).catch(() => null);
+  if (reader) {
+    try {
+      return (await reader.bytes()).buffer;
+    } catch {
+      // A provider that cannot answer a range still has bytes to give.
+    }
+  }
+  // Providers that cannot seek still have to be supported: fall back to the
+  // one-shot path rather than refusing to open the book.
+  const reference = record.source;
+  if (reference.kind === "handle") {
+    const handle = await handleFor(record.pdfHash);
+    if (!handle) throw new SourceUnavailable("missing");
+    return (await handle.getFile()).arrayBuffer();
+  }
+  const response = await fetch(Capacitor.convertFileSrc(reference.uri));
+  if (!response.ok) throw new SourceUnavailable("missing");
+  return (await response.blob()).arrayBuffer();
+}
 
 /**
  * The bytes of a book, however it is stored. Throws `SourceUnavailable` when a
@@ -242,8 +393,7 @@ export async function readBookBytes(record) {
       if (state !== "granted")
         state = await handle.requestPermission?.({ mode: "read" });
       if (state !== "granted") throw new SourceUnavailable("permission");
-      const file = await handle.getFile();
-      return await file.arrayBuffer();
+      return await readLinkedBytes(record);
     } catch (error) {
       if (error instanceof SourceUnavailable) throw error;
       throw new SourceUnavailable("missing");
@@ -251,9 +401,7 @@ export async function readBookBytes(record) {
   }
   if (reference.kind === "uri") {
     try {
-      const response = await fetch(Capacitor.convertFileSrc(reference.uri));
-      if (!response.ok) throw new SourceUnavailable("missing");
-      return await (await response.blob()).arrayBuffer();
+      return await readLinkedBytes(record);
     } catch (error) {
       if (error instanceof SourceUnavailable) throw error;
       throw new SourceUnavailable("missing");

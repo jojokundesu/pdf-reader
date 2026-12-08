@@ -87,3 +87,78 @@ test("only one DjVu WebAssembly build is emitted", () => {
   );
   assert.equal(wasm.length, 1, `packed ${wasm.join(", ")}`);
 });
+
+test("a linked book is read in windows, never in one piece", () => {
+  // The plugin offers random access…
+  assert.match(plugin, /public void readRange\(PluginCall call\)/);
+  assert.match(plugin, /channel\.read\(buffer, start \+ read\)/);
+  assert.match(plugin, /RANGE_UNSUPPORTED/);
+  // …and the reader asks PDF.js for exactly the windows the page needs.
+  assert.match(main, /PDFDataRangeTransport/);
+  assert.match(main, /disableAutoFetch: true/);
+  assert.match(main, /disableStream: true/);
+  assert.match(sources, /export async function readRange\("?|, offset, length/);
+  // The export and conversion path reads chunks too.
+  assert.match(sources, /async function readLinkedBytes\(record\)/);
+});
+
+test("a dead worker can never block opening a book", () => {
+  assert.match(main, /const DESTROY_TIMEOUT = 700/);
+  assert.match(main, /async function retireDocument\(\)/);
+  assert.match(main, /killWorker\(\)/);
+  assert.ok(
+    !/if \(pdf\) await pdf\.destroy\(\);/.test(main),
+    "openBook still awaits destroy() without a deadline",
+  );
+  // Every PDF.js call has a deadline.
+  assert.match(main, /const PAGE_TIMEOUT = 4_000/);
+  assert.match(main, /const RENDER_TIMEOUT = 8_000/);
+  assert.match(main, /new PdfStalled/);
+});
+
+test("the loading veil covers the shelf, not just the reading stage", () => {
+  const markup = main.slice(0, main.indexOf("function refreshIcons"));
+  const stageStart = markup.indexOf('<section id="stage"');
+  const stageEnd = markup.indexOf("</section>", stageStart);
+  const veil = markup.indexOf('<div id="loading"');
+  const style = read("src/style.css");
+  assert.ok(veil > stageEnd, "the veil is still inside #stage");
+  assert.match(style, /\.loading \{\n  position: fixed;/);
+});
+
+test("a broken picker falls back, a cancelled one does not", () => {
+  assert.match(sources, /if \(isNative\(\)\) throw new Error\(/);
+  const fallback = main.slice(
+    main.indexOf("async function importFromPlatform"),
+    main.indexOf("function startBookImport"),
+  );
+  assert.match(
+    fallback,
+    /catch \(error\) \{[\s\S]*\$\("#pdfFile"\)\.click\(\);/,
+  );
+  assert.ok(
+    !/performance\.now\(\) - startedAt < 400/.test(fallback),
+    "the 400 ms timer fallback is still there",
+  );
+});
+
+test("the Android picker offers every format the reader converts", () => {
+  for (const mime of [
+    "text/html",
+    "application/x-cbz",
+    "application/vnd.comicbook-rar",
+    "application/x-cbr",
+    "application/vnd.amazon.ebook",
+    "image/x-djvu",
+  ])
+    assert.ok(plugin.includes(`"${mime}"`), `${mime} is not offered`);
+  assert.match(
+    plugin,
+    /try \(android\.content\.res\.AssetFileDescriptor descriptor =/,
+  );
+});
+
+test("the splash hands over to the app theme", () => {
+  const styles = read("android/app/src/main/res/values/styles.xml");
+  assert.match(styles, /postSplashScreenTheme">@style\/AppTheme\.NoActionBar</);
+});

@@ -2,6 +2,7 @@ package com.flipvault.pro;
 
 import android.content.ContentResolver;
 import android.content.Intent;
+import android.os.ParcelFileDescriptor;
 import android.database.Cursor;
 import android.net.Uri;
 import android.provider.OpenableColumns;
@@ -16,6 +17,10 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
+
+import java.io.FileInputStream;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 
 /**
  * Lets the web layer keep a book where the reader saved it instead of copying
@@ -34,10 +39,19 @@ public class SourceFilesPlugin extends Plugin {
         "application/pdf",
         "application/epub+zip",
         "application/vnd.comicbook+zip",
+        "application/x-cbz",
+        "application/vnd.comicbook-rar",
+        "application/x-cbr",
         "application/x-mobipocket-ebook",
+        "application/vnd.amazon.ebook",
         "image/vnd.djvu",
-        "text/plain"
+        "image/x-djvu",
+        "text/plain",
+        "text/html"
     };
+
+    /** The most a single range read may return, bounding one call's memory. */
+    private static final long MAX_RANGE = 8L * 1024L * 1024L;
 
     @PluginMethod
     public void pick(PluginCall call) {
@@ -100,12 +114,12 @@ public class SourceFilesPlugin extends Plugin {
         if (uri != null) {
             try {
                 ContentResolver resolver = getContext().getContentResolver();
-                android.content.res.AssetFileDescriptor descriptor =
-                    resolver.openAssetFileDescriptor(uri, "r");
-                if (descriptor != null) {
-                    exists = true;
-                    size = descriptor.getLength();
-                    descriptor.close();
+                try (android.content.res.AssetFileDescriptor descriptor =
+                    resolver.openAssetFileDescriptor(uri, "r")) {
+                    if (descriptor != null) {
+                        exists = true;
+                        size = descriptor.getLength();
+                    }
                 }
                 try (Cursor cursor = resolver.query(uri, null, null, null, null)) {
                     if (cursor != null && cursor.moveToFirst()) {
@@ -124,6 +138,71 @@ public class SourceFilesPlugin extends Plugin {
         out.put("size", size);
         out.put("name", name);
         call.resolve(out);
+    }
+
+    /**
+     * Read a window of a linked book straight from the provider.
+     *
+     * This is what keeps a 524-page PDF out of WebView memory: PDF.js asks for
+     * the few kilobytes it needs, and the file descriptor seeks to them. A
+     * provider that cannot seek (or reports no size) is rejected with a
+     * recognisable code so the web layer falls back to a one-shot read instead
+     * of hanging on a range that will never arrive.
+     */
+    @PluginMethod
+    public void readRange(PluginCall call) {
+        String raw = call.getString("uri");
+        if (raw == null) {
+            call.reject("No file given", "RANGE_UNSUPPORTED");
+            return;
+        }
+        com.getcapacitor.JSObject data = call.getData();
+        long offset = Math.max(0, data.optLong("offset", 0));
+        long length = Math.min(MAX_RANGE, Math.max(0, data.optLong("length", 0)));
+        Uri uri = Uri.parse(raw);
+        try {
+            ContentResolver resolver = getContext().getContentResolver();
+            try (ParcelFileDescriptor descriptor = resolver.openFileDescriptor(uri, "r")) {
+                if (descriptor == null) {
+                    call.reject("That file is not readable", "RANGE_UNSUPPORTED");
+                    return;
+                }
+                try (FileInputStream stream = new FileInputStream(descriptor.getFileDescriptor())) {
+                    FileChannel channel = stream.getChannel();
+                    long size = channel.size();
+                    if (size <= 0) {
+                        // Some providers answer with a stream and no length; a
+                        // range reader cannot be built on top of that.
+                        call.reject("This file has no readable length", "RANGE_UNSUPPORTED");
+                        return;
+                    }
+                    long start = Math.min(offset, size);
+                    int take = (int) Math.min(length, size - start);
+                    ByteBuffer buffer = ByteBuffer.allocate(take);
+                    int read = 0;
+                    while (read < take) {
+                        int chunk = channel.read(buffer, start + read);
+                        if (chunk <= 0) break;
+                        read += chunk;
+                    }
+                    byte[] bytes = new byte[read];
+                    buffer.flip();
+                    buffer.get(bytes);
+                    com.getcapacitor.JSObject out = new com.getcapacitor.JSObject();
+                    // android.util.Base64 is available on every supported API
+                    // level; java.util.Base64 needs Android 8.
+                    out.put(
+                        "data",
+                        android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+                    );
+                    out.put("bytesRead", read);
+                    call.resolve(out);
+                }
+            }
+        } catch (Exception error) {
+            Log.d(TAG, "readRange failed for " + raw + ": " + error.getMessage());
+            call.reject("This file cannot be read in ranges", "RANGE_UNSUPPORTED");
+        }
     }
 
     /** Try to make a URI handed over by another app durable. */
@@ -168,7 +247,10 @@ public class SourceFilesPlugin extends Plugin {
             getContext()
                 .getContentResolver()
                 .takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        } catch (SecurityException error) {
+        } catch (Exception error) {
+            // Providers throw SecurityException for a refused grant and
+            // IllegalArgumentException or UnsupportedOperationException for a
+            // URI they never offered one on; all of them mean "not durable".
             Log.d(TAG, "Could not persist " + uri + ": " + error.getMessage());
             return false;
         }

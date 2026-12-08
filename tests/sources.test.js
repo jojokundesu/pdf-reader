@@ -15,6 +15,11 @@ globalThis.structuredClone = (value) => {
   }
 };
 import * as sources from "../src/sources.js";
+import {
+  fingerprint,
+  fingerprintFromWindows,
+  fingerprintWindows,
+} from "../src/storage.js";
 
 const hash = "b".repeat(64);
 
@@ -122,4 +127,74 @@ test("books stored inside the vault still open the old way", async () => {
   assert.equal(sources.keepsCopy(record.source), true);
   assert.equal((await sources.readBookBytes(record)).byteLength, 64);
   assert.equal(sources.storedBytes(record), 64);
+});
+
+test("a linked file can be read a window at a time", async () => {
+  const bytes = new Uint8Array(4096).map((_, i) => i % 251);
+  const handle = {
+    queryPermission: async () => "granted",
+    requestPermission: async () => "granted",
+    getFile: async () => ({
+      size: bytes.length,
+      slice: (start, end) => ({
+        arrayBuffer: async () => bytes.slice(start, end).buffer,
+      }),
+      arrayBuffer: async () => bytes.buffer,
+    }),
+  };
+  await store.put("pdfFiles", {
+    pdfHash: hash,
+    title: "Atlas",
+    source: { kind: "handle", name: "Atlas.pdf" },
+  });
+  await store.put("sources", { pdfHash: hash, handle });
+  const record = await store.get("pdfFiles", hash);
+  const info = await sources.rangeInfo(record);
+  assert.deepEqual(info, { size: 4096 });
+  const window = await sources.readRange(record, 100, 50);
+  assert.deepEqual(window, bytes.slice(100, 150));
+  const reader = await sources.rangeReader(record);
+  const windows = await reader.fingerprintParts(fingerprintWindows(4096));
+  assert.equal(
+    await fingerprintFromWindows(4096, windows),
+    await fingerprint(bytes.buffer),
+  );
+});
+
+test("a book stored inside the vault has no range to read", async () => {
+  await store.put("pdfFiles", {
+    pdfHash: hash,
+    title: "Old book",
+    data: new ArrayBuffer(64),
+  });
+  const record = await store.get("pdfFiles", hash);
+  assert.equal(await sources.rangeInfo(record), null);
+  await assert.rejects(
+    () => sources.rangeReader(record),
+    (error) => error.name === "RangeUnavailable",
+  );
+});
+
+test("the whole-file read still works when a provider cannot seek", async () => {
+  const handle = {
+    queryPermission: async () => "granted",
+    requestPermission: async () => "granted",
+    getFile: async () => ({
+      size: 32,
+      slice: () => ({
+        arrayBuffer: async () => {
+          throw new Error("no random access here");
+        },
+      }),
+      arrayBuffer: async () => new ArrayBuffer(32),
+    }),
+  };
+  await store.put("pdfFiles", {
+    pdfHash: hash,
+    title: "Atlas",
+    source: { kind: "handle" },
+  });
+  await store.put("sources", { pdfHash: hash, handle });
+  const record = await store.get("pdfFiles", hash);
+  assert.equal((await sources.readBookBytes(record)).byteLength, 32);
 });

@@ -1,6 +1,6 @@
 {
   "name": "flipvault-pro",
-  "version": "1.8.1",
+  "version": "1.8.2",
   "private": true,
   "type": "module",
   "scripts": {
@@ -18,7 +18,8 @@
     "predev": "npm run dictionary",
     "prebuild": "npm run dictionary",
     "pretest:e2e": "npm run dictionary",
-    "test:polish": "node tests/reader-polish.mjs"
+    "test:polish": "node tests/reader-polish.mjs",
+    "test:stability": "node tests/stability.mjs"
   },
   "dependencies": {
     "@capacitor/android": "^7.6.10",

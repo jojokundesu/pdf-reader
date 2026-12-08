@@ -1,5 +1,12 @@
 import { Capacitor } from "@capacitor/core";
 import * as sources from "./sources";
+import {
+  RangeUnavailable,
+  createRangeReader,
+  turnProgress,
+  withTimeout,
+} from "./range-source";
+import { fingerprintFromWindows, fingerprintWindows } from "./storage.js";
 import { PageTurnAudio } from "./page-audio";
 import pageTurnSoundUrl from "./assets/page-turn.mp3?url";
 import { horizontalIntent, interiorFoldPoint, completeTurn } from "./gestures";
@@ -165,6 +172,73 @@ const pdfOptions = {
   cMapUrl: import.meta.env.BASE_URL + "cmaps/",
   cMapPacked: true,
 };
+
+/* ── timeouts ──────────────────────────────────────────────────────────────
+ * A PDF.js worker can be suspended or killed by Android while the app sits in
+ * the background. Every call that crosses into it therefore gets a deadline: a
+ * worker that never answers must cost the reader a retry, never a tap that
+ * hangs forever. */
+const OPEN_TIMEOUT = 12_000; // parsing a fresh document
+const PAGE_TIMEOUT = 4_000; // one page's object
+const RENDER_TIMEOUT = 8_000; // one page's raster
+const DESTROY_TIMEOUT = 700; // a wedged worker must not delay the next book
+const PROBE_TIMEOUT = 1_800; // "is this worker still alive?"
+const RESUME_PROBE_AFTER = 20_000; // backgrounded longer than this, check first
+
+/** A PDF.js call that did not come back. Distinct from a missing file. */
+class PdfStalled extends Error {
+  constructor(what) {
+    super(`The page engine stopped answering (${what}).`);
+    this.name = "PdfStalled";
+  }
+}
+
+// One worker for the reader, created on demand so it can be terminated and
+// replaced without reloading the app. A terminated worker never blocks: its
+// destroy() does not wait for a reply that will not come.
+let pdfWorker = null;
+function readerWorker() {
+  if (pdfWorker === null) {
+    try {
+      pdfWorker = new pdfjs.PDFWorker({ name: "flipvault-reader" });
+    } catch {
+      pdfWorker = null;
+      return undefined;
+    }
+  }
+  return pdfWorker || undefined;
+}
+function killWorker() {
+  const worker = pdfWorker;
+  pdfWorker = null;
+  try {
+    worker?.destroy();
+  } catch {
+    /* already gone */
+  }
+}
+
+/** Hand a canvas's backing store back now instead of at the next GC. */
+function releaseCanvas(canvas) {
+  if (!canvas) return;
+  try {
+    // 1×1 rather than 0×0: both free the backing store, but a stray drawImage
+    // of a released canvas silently draws nothing instead of throwing.
+    canvas.width = 1;
+    canvas.height = 1;
+  } catch {
+    /* a canvas already detached is fine */
+  }
+}
+/** A page bitmap and the decoded image data PDF.js keeps behind it. */
+function releaseEntry(entry) {
+  releaseCanvas(entry?.canvas);
+  try {
+    entry?.pdfPage?.cleanup?.();
+  } catch {
+    /* page already released */
+  }
+}
 const $ = (s) => document.querySelector(s),
   $$ = (s) => [...document.querySelectorAll(s)];
 const icon = (name, cls = "") => `<i data-lucide="${name}" class="${cls}"></i>`;
@@ -179,6 +253,21 @@ const esc = (s) =>
       ],
   );
 let nativeVaultEnabled = false;
+// The document's open and teardown bookkeeping. `pdfTask` is the loading task
+// (destroying it is what frees the worker), `pdfTransport` a range transport
+// for a linked file, `pdfReader` its reader. `openToken` makes a tap on a
+// second book cancel the first rather than race it.
+let pdfStallSuspected = false;
+// What the last open actually did: "range" (windows of the original file) or
+// "bytes" (a copy handed to PDF.js). Read by the stability suite.
+let lastOpenInfo = null;
+let pdfTask = null,
+  pdfTransport = null,
+  pdfReader = null,
+  openToken = 0,
+  pendingDoc = null,
+  healing = false,
+  hiddenSince = 0;
 let pdf,
   book,
   state,
@@ -225,9 +314,9 @@ app.innerHTML = `
 <main><section id="home" class="home" aria-label="Your library"><div class="home-hero"><div><div class="eyebrow">YOUR READING ROOM</div><h1>A little less noise. A little more book.</h1><p class="home-sub">Everything you read and mark stays on this device.</p></div><div class="home-hero-actions"><button id="homeImport" class="primary home-import">${icon("plus")}<span>Add a book</span></button><button id="homeBackup" class="secondary home-backup">${icon("shield-check")}<span>Back up reading data</span></button></div></div><div id="homeContinue" class="home-continue" hidden></div><div class="home-head-row"><h2 class="home-title">Your books</h2><span id="homeCount" class="home-count"></span></div><div id="homeGrid" class="home-grid"></div></section>
 <div class="workspace-header hud"><div><div class="eyebrow">YOUR READING ROOM</div><h1>A little less noise. A little more book.</h1></div><button id="focus" class="subtle">${icon("maximize")}<span>Focus mode</span></button></div>
 <div class="reader-toolbar hud"><div class="toolbar-group"><button id="layout" class="text-btn">${icon("panels-top-left")}<span>Auto spread</span>${icon("chevron-down")}</button><span class="divider"></span><button id="theme" class="text-btn">${icon("sun")}<span>Original paper</span>${icon("chevron-down")}</button></div><div class="toolbar-group"><span class="tool-label">TOOLS</span>${btn("addClip", "paperclip", "Attach a paperclip")}</div></div>
-<section id="stage" class="stage" aria-label="Interactive book reader"><div class="stage-ambient"></div><div id="bookViewport" class="book-viewport"><div id="bookSurface" class="book-surface"><div id="leftPage" class="page left-page"><canvas id="leftPdf"></canvas><div id="leftHighlightLayer" class="text-highlight-layer" aria-hidden="true"></div><div id="leftSearchLayer" class="search-layer" aria-hidden="true"></div><div id="leftTextLayer" class="text-layer" aria-label="Selectable page text"></div><div id="leftSelectionLayer" class="selection-layer" aria-hidden="true"></div><div id="leftUI" class="page-ui"></div></div><div id="rightPage" class="page right-page"><canvas id="pdfCanvas"></canvas><div id="highlightLayer" class="text-highlight-layer"></div><div id="searchLayer" class="search-layer" aria-hidden="true"></div><div id="textLayer" class="text-layer" aria-label="Selectable page text"></div><div id="selectionLayer" class="selection-layer" aria-hidden="true"></div><div id="uiLayer" class="page-ui"></div></div><div id="edgeTabs" class="edge-tabs"></div><canvas id="curlCanvas"></canvas></div></div><div id="loading" class="loading" hidden><span class="spinner"></span><span>Preparing your pages…</span></div><div class="stage-caption hud"><span>${icon("move-horizontal")} Swipe to turn the page · press and hold a word to select it</span><span id="readingTime">A little time, well spent.</span></div></section>
+<section id="stage" class="stage" aria-label="Interactive book reader"><div class="stage-ambient"></div><div id="bookViewport" class="book-viewport"><div id="bookSurface" class="book-surface"><div id="leftPage" class="page left-page"><canvas id="leftPdf"></canvas><div id="leftHighlightLayer" class="text-highlight-layer" aria-hidden="true"></div><div id="leftSearchLayer" class="search-layer" aria-hidden="true"></div><div id="leftTextLayer" class="text-layer" aria-label="Selectable page text"></div><div id="leftSelectionLayer" class="selection-layer" aria-hidden="true"></div><div id="leftUI" class="page-ui"></div></div><div id="rightPage" class="page right-page"><canvas id="pdfCanvas"></canvas><div id="highlightLayer" class="text-highlight-layer"></div><div id="searchLayer" class="search-layer" aria-hidden="true"></div><div id="textLayer" class="text-layer" aria-label="Selectable page text"></div><div id="selectionLayer" class="selection-layer" aria-hidden="true"></div><div id="uiLayer" class="page-ui"></div></div><div id="edgeTabs" class="edge-tabs"></div><canvas id="curlCanvas"></canvas></div></div><div class="stage-caption hud"><span>${icon("move-horizontal")} Swipe to turn the page · press and hold a word to select it</span><span id="readingTime">A little time, well spent.</span></div></section>
 <footer class="bottom-panel hud"><div class="page-controls"><div class="progress-copy"><span id="progressLabel">YOUR PROGRESS</span><strong id="progressPercent">0%</strong></div><div class="pagination"><label class="page-input"><input id="pageInput" type="number" min="1" value="1" aria-label="Go to page"><span id="pageTotal">/ 12</span></label></div><div class="footer-actions">${btn("sound", "volume-2", "Toggle page sound")}${btn("filmToggle", "gallery-horizontal-end", "Toggle page thumbnails", "active")}${btn("export", "download", "Export & study summary")}</div></div><div id="filmstrip" class="filmstrip" aria-label="Page thumbnails"></div><div class="footer-note"><span>${icon("lock-keyhole")} Your books. Your notes. Only on your device.</span><span id="sessionLabel">MADE FOR SLOW READING</span></div></footer>
-</main></div><div id="drawerBackdrop" class="drawer-backdrop" hidden></div><aside id="drawer" class="drawer" hidden></aside><div id="popover" class="popover" hidden></div><section id="focusPanel" class="focus-tools-panel" aria-label="Reader tools" hidden></section><button id="resumeDialog" class="resume-popup" hidden>${icon("message-square")}<span>Resume dialog</span></button><button id="resumeDrawer" class="resume-popup resume-drawer" hidden>${icon("panel-right-open")}<span>Resume panel</span></button><button id="resumePopover" class="resume-popup resume-menu" hidden>${icon("menu")}<span>Resume menu</span></button><button id="resumeReference" class="resume-popup resume-reference" hidden>${icon("panels-left-bottom")}<span>Resume reference</span></button><div id="toast" class="toast" role="status" hidden></div><section id="readerSearch" class="reader-search" role="search" aria-label="Search this book" hidden><button id="closeSearch" class="search-close" aria-label="Close search">${icon("x")}</button><input id="searchInput" type="search" enterkeyhint="search" placeholder="Find in this document" aria-label="Find in this document" autocomplete="off"><span id="searchStatus" class="search-status" aria-live="polite">0 of 0</span><button id="previousSearchHit" aria-label="Previous match">${icon("chevron-left")}</button><button id="nextSearchHit" aria-label="Next match">${icon("chevron-right")}</button><button id="selectSearchHit" aria-label="Actions for current match" title="Select this match for copy, highlight or meaning" disabled>⋯</button></section><div id="selectionActions" class="selection-actions" role="toolbar" aria-label="Selected text actions" hidden><span id="selectionCount">Selected text</span><button id="copySelection">Copy</button><button id="highlightSelection">Highlight</button><button id="meaningSelection">Meaning</button><button id="translateSelection">Translate</button><button id="commentSelection">Comment</button><button id="moreSelection" aria-expanded="false">More</button><button id="clearSelection" aria-label="Dismiss selection actions">×</button></div><div id="selectionMenu" class="selection-menu" hidden><button id="selectAllSelection">Select all on page</button><button id="shareSelection">Share selection</button><div class="highlight-colors" role="group" aria-label="Highlight colour"></div></div><input id="pdfFile" type="file" accept=".pdf,.epub,.mobi,.azw,.azw3,.cbz,.cbr,.djvu,.djv,.txt,.html,.htm,application/pdf,application/epub+zip,text/plain,text/html" multiple hidden><input id="vaultFile" type="file" accept=".json,.flipvault,application/json" hidden><input id="artworkFile" type="file" accept="image/jpeg,image/png,image/webp" hidden><input id="artworkPdf" type="file" accept=".pdf,application/pdf" hidden><dialog id="dialog"></dialog><div id="reference" class="reference" hidden></div>`;
+</main></div><div id="loading" class="loading" hidden><span class="spinner"></span><span>Preparing your pages…</span></div><div id="drawerBackdrop" class="drawer-backdrop" hidden></div><aside id="drawer" class="drawer" hidden></aside><div id="popover" class="popover" hidden></div><section id="focusPanel" class="focus-tools-panel" aria-label="Reader tools" hidden></section><button id="resumeDialog" class="resume-popup" hidden>${icon("message-square")}<span>Resume dialog</span></button><button id="resumeDrawer" class="resume-popup resume-drawer" hidden>${icon("panel-right-open")}<span>Resume panel</span></button><button id="resumePopover" class="resume-popup resume-menu" hidden>${icon("menu")}<span>Resume menu</span></button><button id="resumeReference" class="resume-popup resume-reference" hidden>${icon("panels-left-bottom")}<span>Resume reference</span></button><div id="toast" class="toast" role="status" hidden></div><section id="readerSearch" class="reader-search" role="search" aria-label="Search this book" hidden><button id="closeSearch" class="search-close" aria-label="Close search">${icon("x")}</button><input id="searchInput" type="search" enterkeyhint="search" placeholder="Find in this document" aria-label="Find in this document" autocomplete="off"><span id="searchStatus" class="search-status" aria-live="polite">0 of 0</span><button id="previousSearchHit" aria-label="Previous match">${icon("chevron-left")}</button><button id="nextSearchHit" aria-label="Next match">${icon("chevron-right")}</button><button id="selectSearchHit" aria-label="Actions for current match" title="Select this match for copy, highlight or meaning" disabled>⋯</button></section><div id="selectionActions" class="selection-actions" role="toolbar" aria-label="Selected text actions" hidden><span id="selectionCount">Selected text</span><button id="copySelection">Copy</button><button id="highlightSelection">Highlight</button><button id="meaningSelection">Meaning</button><button id="translateSelection">Translate</button><button id="commentSelection">Comment</button><button id="moreSelection" aria-expanded="false">More</button><button id="clearSelection" aria-label="Dismiss selection actions">×</button></div><div id="selectionMenu" class="selection-menu" hidden><button id="selectAllSelection">Select all on page</button><button id="shareSelection">Share selection</button><div class="highlight-colors" role="group" aria-label="Highlight colour"></div></div><input id="pdfFile" type="file" accept=".pdf,.epub,.mobi,.azw,.azw3,.cbz,.cbr,.djvu,.djv,.txt,.html,.htm,application/pdf,application/epub+zip,text/plain,text/html" multiple hidden><input id="vaultFile" type="file" accept=".json,.flipvault,application/json" hidden><input id="artworkFile" type="file" accept="image/jpeg,image/png,image/webp" hidden><input id="artworkPdf" type="file" accept=".pdf,application/pdf" hidden><dialog id="dialog"></dialog><div id="reference" class="reference" hidden></div>`;
 function refreshIcons() {
   createIcons({ icons, attrs: { "stroke-width": 1.65 } });
 }
@@ -241,6 +330,14 @@ function toast(text) {
 }
 function fail(error) {
   console.error(error);
+  // A call that ran out of time is not the same as a bad file: ask the worker
+  // whether it is still there, and rebuild the reader around it if it is not.
+  if (error instanceof PdfStalled) {
+    pdfStallSuspected = true;
+    hideVeil();
+    run(healStalledWorker)();
+    return;
+  }
   toast(error.message || "Something went wrong. Please try again.");
   hideVeil();
 }
@@ -282,6 +379,48 @@ function getState(hash) {
     readingGoal: 20,
   };
 }
+let vaultSyncQueue = Promise.resolve();
+/**
+ * Write the backup copy of the reading data (Android Documents, or a linked
+ * vault file) off to one side.
+ *
+ * This is a file system write to somewhere the app does not control; a slow or
+ * unreachable provider used to be awaited inside `save()`, which meant it could
+ * stall `openBook()` and `showHome()` behind a Documents provider that had gone
+ * to sleep. The IndexedDB write is what the reader depends on, and that has
+ * already happened by the time this runs.
+ */
+function syncVaultCopy() {
+  vaultSyncQueue = vaultSyncQueue
+    .catch(() => {})
+    .then(async () => {
+      let data;
+      try {
+        data = await store.vaultData();
+      } catch {
+        return;
+      }
+      if (nativeVaultEnabled) {
+        const written = await withTimeout(store.syncNativeVault(data), 8000);
+        if (!written.ok) {
+          nativeVaultEnabled = false;
+          toast("Auto-backup needs attention. Open Vault to enable it again.");
+        }
+      }
+      if (vaultHandle) {
+        try {
+          const writable = await vaultHandle.createWritable();
+          await writable.write(JSON.stringify(data));
+          await writable.close();
+        } catch {
+          $("#vault span").textContent = "Backup needs attention";
+          toast("Local backup failed. Relink your vault file.");
+          vaultHandle = null;
+        }
+      }
+    });
+  return vaultSyncQueue;
+}
 async function save() {
   if (!state) return;
   state.lastPage = page;
@@ -300,26 +439,9 @@ async function save() {
       await store.put("settings", snapshot.pdfHash, "activePdfHash");
       $("#vault span").textContent =
         vaultHandle || nativeVaultEnabled ? "Vault synced" : "Saved on device";
-      if (nativeVaultEnabled) {
-        try {
-          await store.syncNativeVault(await store.vaultData());
-        } catch (e) {
-          nativeVaultEnabled = false;
-          toast("Auto-backup needs attention. Open Vault to enable it again.");
-        }
-      }
-      if (vaultHandle) {
-        try {
-          const writable = await vaultHandle.createWritable();
-          await writable.write(JSON.stringify(await store.vaultData()));
-          await writable.close();
-        } catch (e) {
-          $("#vault span").textContent = "Backup needs attention";
-          toast("Local backup failed. Relink your vault file.");
-          vaultHandle = null;
-        }
-      }
     });
+  // Deliberately not awaited: the reading state is durable already.
+  if (nativeVaultEnabled || vaultHandle) saveQueue.then(syncVaultCopy);
   return saveQueue;
 }
 let lastScheduledPage = 0;
@@ -332,7 +454,10 @@ function scheduleSave(delay = null) {
   lastScheduledPage = page;
   saveTimer = setTimeout(() => save().catch(fail), Math.max(0, delay));
 }
-async function importPDF(file, { open = true, picked = null, stay = false } = {}) {
+async function importPDF(
+  file,
+  { open = true, picked = null, stay = false } = {},
+) {
   showVeil(`Reading ${file.name} on this device…`);
   try {
     const sourceData = await file.arrayBuffer();
@@ -414,7 +539,7 @@ async function offerRelink(b, error) {
   const permission = error?.reason === "permission";
   const d = dialog(
     permission ? "FlipVault needs the file again" : "That file has moved",
-    `<p>FlipVault keeps your books where you saved them, so a 40&nbsp;MB PDF costs nothing on top. <strong>${b.title}</strong> ${
+    `<p>FlipVault keeps your books where you saved them, so a 40&nbsp;MB PDF costs nothing on top. <strong>${esc(b.title)}</strong> ${
       permission
         ? "is still on this device, but the app no longer has permission to read it."
         : "has been moved, renamed or deleted since you added it."
@@ -500,65 +625,374 @@ async function linkStoredBook(record) {
   return true;
 }
 
-async function openBook(b) {
-  // Opening a book is the one place a veil is legitimate: parsing a 40 MB file
-  // really does take a moment.
-  showVeil("Preparing your pages…");
-  // Resolve the file before anything is torn down: a book whose file has moved
-  // must not leave the reader half-dismantled behind the relink dialog.
-  let bytes;
+/**
+ * Is the page engine still answering?
+ *
+ * Android can suspend or kill the PDF.js worker while an app is backgrounded.
+ * The document object survives that with every pending promise still pending,
+ * so nothing fails — everything just waits. This asks one page for its object
+ * with a deadline, which is the cheapest question that distinguishes "slow"
+ * from "gone".
+ */
+async function pdfAnswers(doc = pdf, n = page) {
+  if (!doc) return true;
+  const answer = await withTimeout(
+    doc.getPage(Math.max(1, Math.min(doc.numPages || 1, n))),
+    PROBE_TIMEOUT,
+  );
+  return answer.ok;
+}
+
+/**
+ * Wake a wedged worker without losing the reader's place.
+ *
+ * The old document is thrown away (its worker is terminated, not asked to
+ * close), every cached bitmap goes with it, and the book is reopened on the
+ * page the reader was on. If the file itself has gone, the open path offers the
+ * relink dialog instead of pretending nothing happened.
+ */
+async function healStalledWorker() {
+  if (healing || !book || !pdf) return false;
+  healing = true;
   try {
-    bytes = await sources.readBookBytes(b);
-  } catch (error) {
-    if (error instanceof sources.SourceUnavailable) {
-      hideVeil();
-      await offerRelink(b, error);
-      return;
-    }
-    throw error;
+    if (await pdfAnswers()) return false;
+    const target = book,
+      atPage = page;
+    toast("Reconnecting to your book…");
+    killWorker();
+    await retireDocument();
+    clearPageCache();
+    dropComposites();
+    thumbs.clear();
+    textCache.clear();
+    thumbQueue.length = 0;
+    await openBook(target, { atPage, heal: true });
+    return true;
+  } finally {
+    healing = false;
   }
-  if (state) await save();
-  renderToken++;
-  if (pdf) await pdf.destroy();
-  cache.clear();
-  thumbs.clear();
-  textCache.clear();
-  pageRenders.clear();
-  book = b;
-  pdf = await pdfjs.getDocument({
+}
+
+/**
+ * A range transport over a linked file: PDF.js asks for the window it needs and
+ * the reader reads exactly that many bytes from the original.
+ *
+ * `disableAutoFetch`/`disableStream` are set by the caller, so a 524-page PDF is
+ * never pulled into memory ahead of the page being read. A read that fails
+ * aborts the transport rather than leaving PDF.js waiting for bytes that will
+ * never arrive.
+ */
+function rangeTransportFor(reader) {
+  const transport = new pdfjs.PDFDataRangeTransport(reader.size, null);
+  let loadingTask = null;
+  let failOpen = null;
+  // A read that fails has to fail the open at once: PDF.js would otherwise ask
+  // for the same window again and wait forever, which is indistinguishable
+  // from a hung worker behind the veil.
+  const failed = new Promise((_, reject) => {
+    failOpen = reject;
+  });
+  failed.catch(() => {});
+  transport.requestDataRange = (begin, end) => {
+    if (reader.aborted) return;
+    reader.read(begin, end - begin).then(
+      (chunk) => {
+        if (reader.aborted) return;
+        transport.onDataRange(begin, chunk);
+      },
+      (error) => {
+        reader.abort();
+        try {
+          loadingTask?.destroy?.();
+        } catch {
+          /* already gone */
+        }
+        failOpen(
+          error instanceof RangeUnavailable
+            ? error
+            : new RangeUnavailable("read-failed"),
+        );
+      },
+    );
+  };
+  return {
+    transport,
+    failed,
+    bind(task) {
+      loadingTask = task;
+    },
+  };
+}
+/**
+ * Get a document for a book, reading as little of it as possible.
+ *
+ * A linked file is opened through a range transport, so only the bytes the
+ * visible page needs are read; a stored or browser file is handed over as
+ * bytes, which is the only way pdf.js can parse it. Either way the call has a
+ * deadline: `getDocument` on a dead worker must not hang the tap.
+ */
+async function loadBookDocument(b) {
+  const info = await sources.rangeInfo(b).catch(() => null);
+  if (info) {
+    let reader = null;
+    try {
+      reader = await sources.rangeReader(b);
+      if (reader) {
+        const { transport, failed, bind } = rangeTransportFor(reader);
+        const task = pdfjs.getDocument({
+          ...pdfOptions,
+          range: transport,
+          length: info.size,
+          disableAutoFetch: true,
+          disableStream: true,
+          worker: readerWorker(),
+        });
+        bind(task);
+        const opened = await withTimeout(
+          Promise.race([task.promise, failed]),
+          OPEN_TIMEOUT,
+        );
+        if (!opened.ok) {
+          reader.abort();
+          task.destroy().catch(() => {});
+          killWorker();
+          if (opened.error instanceof Error) throw opened.error;
+          throw new PdfStalled("opening the book");
+        }
+        lastOpenInfo = {
+          mode: "range",
+          disableAutoFetch: true,
+          disableStream: true,
+          size: info.size,
+        };
+        return {
+          doc: opened.value,
+          task,
+          transport,
+          reader,
+          mode: "range",
+        };
+      }
+    } catch (error) {
+      // A provider that cannot seek, or a bridge that cannot answer, is not a
+      // broken book: read it in one piece instead. This is the path a phone
+      // with an older plugin build takes.
+      reader?.abort();
+      console.warn("Range open unavailable, reading the whole file", error);
+    }
+  }
+  const bytes = await sources.readBookBytes(b);
+  const task = pdfjs.getDocument({
     ...pdfOptions,
     data: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes),
-  }).promise;
-  state = (await store.get("readingState", b.pdfHash)) || getState(b.pdfHash);
-  state.textHighlights ??= {};
-  page = Math.max(1, Math.min(pdf.numPages, state.lastPage));
-  zoom = state.zoomLevel || 1;
-  mode = state.readingMode || "auto";
-  theme = state.theme || "original";
-  rtl = !!state.rtl;
-  baseSeconds = state.totalReadingTimeSeconds || 0;
-  sessionStart = Date.now();
-  rememberReader(b.pdfHash);
-  const mobileReader = matchMedia("(max-width: 700px)").matches;
-  clearSelection();
-  document.body.classList.remove("at-home");
-  $("#bookTitle").textContent = b.title;
-  if (mobileReader) {
-    document.body.classList.add("focus-mode", "focus-filmstrip");
-    fullscreen = true;
-    autoFocus = true;
-    $("#filmstrip").hidden = false;
+    worker: readerWorker(),
+  });
+  const opened = await withTimeout(task.promise, OPEN_TIMEOUT);
+  if (!opened.ok) {
+    task.destroy().catch(() => {});
+    killWorker();
+    if (opened.error instanceof Error) throw opened.error;
+    throw new PdfStalled("opening the book");
   }
-  $("#pageTotal").textContent = "/ " + pdf.numPages;
-  $("#pageInput").max = pdf.numPages;
-  applyTheme();
-  closeDrawer();
-  await render();
-  buildFilm();
-  // The book is readable the moment its pages and thumbnails exist; the
-  // state write that follows must not keep keyboard and touch input locked.
-  ready = true;
-  await save();
+  lastOpenInfo = {
+    mode: "bytes",
+    disableAutoFetch: false,
+    disableStream: false,
+  };
+  return {
+    doc: opened.value,
+    task,
+    transport: null,
+    reader: null,
+    mode: "bytes",
+  };
+}
+
+/** Drop everything that was true of the book that is leaving the stage. */
+function resetReaderRuntime() {
+  turning = false;
+  pendingNav = null;
+  gesture = null;
+  pointers.clear();
+  clearTimeout(prefetchTimer);
+  clearTimeout(holdTimer);
+  thumbQueue.length = 0;
+  pageRenders.clear();
+  textCache.clear();
+  thumbs.clear();
+  clearPageCache();
+  dropComposites();
+  curl.cancel();
+  textJobs = 0;
+  renderToken += 1;
+  searchToken += 1;
+}
+
+/** Free every page bitmap, and the decoded page data behind it. */
+function clearPageCache() {
+  for (const entry of cache.values()) releaseEntry(entry);
+  cache.clear();
+}
+
+/**
+ * Let go of the document that is being replaced.
+ *
+ * `PDFDocumentProxy.destroy()` posts a message to the worker and waits for an
+ * answer. When Android has suspended that worker the answer never comes, and a
+ * plain `await` here was the deadlock that left every tap on Home doing
+ * nothing. The wait is therefore bounded, and a worker that misses its deadline
+ * is terminated outright — which is instant, because terminating does not ask
+ * the worker anything.
+ */
+async function retireDocument() {
+  const dyingTask = pdfTask,
+    dyingDoc = pdf;
+  pdf = null;
+  pdfTask = null;
+  pdfTransport = null;
+  pdfReader = null;
+  if (!dyingDoc && !dyingTask) return true;
+  const teardown = (async () => {
+    if (dyingTask?.destroy) await dyingTask.destroy();
+    else if (dyingDoc?.destroy) await dyingDoc.destroy();
+  })().catch(() => {});
+  const settled = await withTimeout(teardown, DESTROY_TIMEOUT);
+  if (!settled.ok) {
+    killWorker();
+    return false;
+  }
+  return true;
+}
+
+/** Rail and toolbar state: exactly one of library / reading room is active. */
+function setRailActive(where) {
+  const library = $("#library"),
+    reader = $("#reader");
+  library?.classList.toggle("active", where === "library");
+  reader?.classList.toggle("active", where === "reader");
+  if (library)
+    library.setAttribute(
+      "aria-current",
+      where === "library" ? "page" : "false",
+    );
+  if (reader)
+    reader.setAttribute("aria-current", where === "reader" ? "page" : "false");
+}
+
+async function openBook(b, { atPage = 0, heal = false } = {}) {
+  if (!b) {
+    await renderHome();
+    return;
+  }
+  const token = ++openToken;
+  const cameFromHome = document.body.classList.contains("at-home");
+  // Opening a book is the one place a veil is legitimate: parsing a 40 MB file
+  // really does take a moment. It is a fixed overlay now, so this is visible on
+  // the shelf too — a tap that is working never looks like a tap that is not.
+  showVeil("Preparing your pages…");
+  let loaded = null;
+  try {
+    // A document an import already parsed is handed over rather than read a
+    // second time: importing a linked 100 MB PDF used to read the whole file,
+    // fingerprint it, then read it again to open it.
+    if (pendingDoc && pendingDoc.pdfHash === b.pdfHash) {
+      loaded = pendingDoc;
+      pendingDoc = null;
+    } else {
+      loaded = await loadBookDocument(b);
+    }
+  } catch (error) {
+    if (token !== openToken) {
+      hideVeil();
+      return;
+    }
+    hideVeil();
+    if (error instanceof sources.SourceUnavailable) {
+      await offerRelink(b, error);
+      if (cameFromHome) await renderHome();
+      return;
+    }
+    console.error(error);
+    toast(
+      error instanceof PdfStalled
+        ? "This book stalled. Try opening it again."
+        : error?.message || "That book could not be opened.",
+    );
+    if (cameFromHome) await renderHome();
+    return;
+  }
+  if (token !== openToken) {
+    // A newer tap owns the stage now; this document is not wanted.
+    try {
+      loaded.task?.destroy?.();
+    } catch {
+      /* already gone */
+    }
+    hideVeil();
+    return;
+  }
+  // From here the open is committed. A failure inside it must still leave the
+  // reader in a coherent state and take the veil down.
+  try {
+    if (state && book) await save().catch(() => {});
+    resetReaderRuntime();
+    await retireDocument();
+    book = b;
+    pdf = loaded.doc;
+    pdfTask = loaded.task || null;
+    pdfTransport = loaded.transport || null;
+    pdfReader = loaded.reader || null;
+    state = (await store.get("readingState", b.pdfHash)) || getState(b.pdfHash);
+    state.textHighlights ??= {};
+    page = atPage
+      ? Math.max(1, Math.min(pdf.numPages, Math.round(atPage)))
+      : Math.max(1, Math.min(pdf.numPages, state.lastPage));
+    zoom = state.zoomLevel || 1;
+    mode = state.readingMode || "auto";
+    theme = state.theme || "original";
+    rtl = !!state.rtl;
+    baseSeconds = state.totalReadingTimeSeconds || 0;
+    sessionStart = Date.now();
+    rememberReader(b.pdfHash);
+    const mobileReader = matchMedia("(max-width: 700px)").matches;
+    clearSelection();
+    document.body.classList.remove("at-home");
+    $("#bookTitle").textContent = b.title;
+    if (mobileReader) {
+      document.body.classList.add("focus-mode", "focus-filmstrip");
+      fullscreen = true;
+      autoFocus = true;
+      $("#filmstrip").hidden = false;
+    }
+    $("#pageTotal").textContent = "/ " + pdf.numPages;
+    $("#pageInput").max = pdf.numPages;
+    setRailActive("reader");
+    applyTheme();
+    closeDrawer();
+    await render();
+    buildFilm();
+    // The book is readable the moment its pages and thumbnails exist; the
+    // state write that follows must not keep keyboard and touch input locked.
+    ready = true;
+    await save();
+    if (heal) toast("Back where you were.");
+  } catch (error) {
+    console.error(error);
+    // A half-open book is not a book: drop the document rather than leave the
+    // reader pointing at something that cannot render.
+    await retireDocument().catch(() => {});
+    book = null;
+    state = null;
+    ready = false;
+    await showHome().catch(() => {});
+    toast(
+      error instanceof PdfStalled
+        ? "This book stalled. Try opening it again."
+        : "That book could not be opened.",
+    );
+  } finally {
+    if (token === openToken) hideVeil();
+  }
 }
 function isSpread() {
   return (
@@ -618,24 +1052,46 @@ function cached(n, scaleBoost = zoom) {
   );
 }
 async function getPageCanvas(n, scaleBoost = zoom) {
-  if (n < 1 || n > pdf.numPages) return null;
+  if (!pdf || n < 1 || n > pdf.numPages) return null;
   const target = renderTarget(scaleBoost),
     key = n;
   const old = cache.get(key);
   if (old && old.res >= target && old.cssH >= fitSize(n).h - 1) return old;
   const pending = pageRenders.get(key);
   if (pending && pending.target >= target) return pending.promise;
+  // A newer, sharper request for the same page supersedes the one in flight:
+  // both would raster the same page, and the older one's pixels are thrown away
+  // the moment it lands.
+  if (pending && pending.target < target) pending.cancel?.();
+  // Remember which document this request belongs to. A render that finishes
+  // after the reader has moved to another book must not touch this book's
+  // caches, and must never be resurrected by a caller that moved on.
   const activeDocument = pdf;
+  const task = { target, promise: null, renderTask: null, cancel: null };
+  task.cancel = () => {
+    try {
+      task.renderTask?.cancel();
+    } catch {
+      /* already finished */
+    }
+  };
   const promise = (async () => {
-    const p = await activeDocument.getPage(n),
+    const pageResult = await withTimeout(
+      activeDocument.getPage(n),
+      PAGE_TIMEOUT,
+    );
+    if (!pageResult.ok) throw new PdfStalled(`page ${n}`);
+    const p = pageResult.value,
       v = p.getViewport({ scale: 1 });
     // The target page's own shape decides how tall its raster must be.
     const size = fitSize(n, v.width / v.height);
     const memory = navigator.deviceMemory || 4;
     // Enough headroom for a 3x raster of an A4 page, capped so that a single
-    // page can never dwarf the device's GPU memory.
+    // page can never dwarf the device's GPU memory. A phone reporting 2–4 GB
+    // gets 8 MP: two full pages plus a composite used to be 45 MB each, which
+    // is most of the free RAM such a device has.
     const pixelBudget =
-      memory <= 2 ? 8_000_000 : memory <= 4 ? 12_000_000 : 16_000_000;
+      memory <= 2 ? 6_000_000 : memory <= 4 ? 8_000_000 : 16_000_000;
     const scale = Math.min(
       (target * size.h) / v.height,
       Math.sqrt(pixelBudget / (v.width * v.height)),
@@ -645,10 +1101,21 @@ async function getPageCanvas(n, scaleBoost = zoom) {
       c = document.createElement("canvas");
     c.width = Math.ceil(vp.width);
     c.height = Math.ceil(vp.height);
-    await p.render({
+    const renderTask = p.render({
       canvasContext: c.getContext("2d", { alpha: false }),
       viewport: vp,
-    }).promise;
+    });
+    task.renderTask = renderTask;
+    const rendered = await withTimeout(renderTask.promise, RENDER_TIMEOUT);
+    if (!rendered.ok) {
+      try {
+        renderTask.cancel();
+      } catch {
+        /* already gone */
+      }
+      releaseCanvas(c);
+      throw new PdfStalled(`page ${n}`);
+    }
     const entry = {
       canvas: c,
       aspect: v.width / v.height,
@@ -661,11 +1128,14 @@ async function getPageCanvas(n, scaleBoost = zoom) {
     };
     if (pdf === activeDocument && Math.abs(n - page) <= PAGE_CACHE_WINDOW) {
       const cachedEntry = cache.get(key);
-      if (!cachedEntry || cachedEntry.res <= target) cache.set(key, entry);
+      if (!cachedEntry || cachedEntry.res <= target) {
+        if (cachedEntry && cachedEntry !== entry) releaseEntry(cachedEntry);
+        cache.set(key, entry);
+      }
     }
     return entry;
   })();
-  const task = { target, promise };
+  task.promise = promise;
   pageRenders.set(key, task);
   try {
     return await promise;
@@ -718,7 +1188,10 @@ function drawTextHighlights(ctx, n, w, h) {
 // results are kept while their source raster lives and reused across turns.
 const composites = new Map();
 const COMPOSITE_LIMIT = 3;
+// A composite is a full-size canvas: forgetting the reference leaves tens of
+// megabytes to the garbage collector on a phone that has none to spare.
 function dropComposites() {
+  for (const item of composites.values()) releaseCanvas(item.canvas);
   composites.clear();
 }
 function annotationStamp(n) {
@@ -733,23 +1206,34 @@ function annotationStamp(n) {
     );
   return `${marks.join("|")}#${clips.join("|")}`;
 }
-async function composite(n) {
+async function composite(n, { curl: forCurl = false } = {}) {
   const e = await getPageCanvas(n);
   if (!e) return null;
   const stamp = annotationStamp(n);
-  const hit = composites.get(n);
+  // Two sizes exist for the same page: the fold only ever needs a 1200 px
+  // sheet, while a study summary wants the full raster. Building the fold's
+  // sheet at the page's own resolution meant a 45 MB canvas per turn that was
+  // immediately shrunk and thrown away.
+  const key = forCurl ? `${n}:curl` : n;
+  const hit = composites.get(key);
   if (hit && hit.source === e.canvas && hit.stamp === stamp) return hit.canvas;
+  const edge = Math.max(e.canvas.width, e.canvas.height);
+  const scale = forCurl && edge > CURL_MAX_EDGE ? CURL_MAX_EDGE / edge : 1;
   const c = document.createElement("canvas");
-  c.width = e.canvas.width;
-  c.height = e.canvas.height;
+  c.width = Math.max(1, Math.round(e.canvas.width * scale));
+  c.height = Math.max(1, Math.round(e.canvas.height * scale));
   const ctx = c.getContext("2d");
-  ctx.drawImage(e.canvas, 0, 0);
+  ctx.imageSmoothingQuality = "medium";
+  ctx.drawImage(e.canvas, 0, 0, c.width, c.height);
   drawTextHighlights(ctx, n, c.width, c.height);
   drawClips(ctx, n, c.width, c.height);
-  composites.set(n, { source: e.canvas, canvas: c, stamp });
-  while (composites.size > COMPOSITE_LIMIT) {
+  const previous = composites.get(key);
+  if (previous) releaseCanvas(previous.canvas);
+  composites.set(key, { source: e.canvas, canvas: c, stamp });
+  while (composites.size > COMPOSITE_LIMIT * 2) {
     const oldest = composites.keys().next().value;
-    if (oldest === n) break;
+    if (oldest === key) break;
+    releaseCanvas(composites.get(oldest)?.canvas);
     composites.delete(oldest);
   }
   return c;
@@ -788,7 +1272,7 @@ function prefetchNeighbours() {
       if (n < 1 || n > doc.numPages) return step();
       if (cached(n)) return step();
       getPageCanvas(n)
-        .then((entry) => (entry ? composite(n) : null))
+        .then((entry) => (entry ? composite(n, { curl: true }) : null))
         .then(
           () => setTimeout(step, 24),
           () => setTimeout(step, 24),
@@ -1623,8 +2107,8 @@ async function turn(dir) {
   turning = true;
   try {
     const [now, upcoming] = await Promise.all([
-      composite(page),
-      composite(page + dir),
+      composite(page, { curl: true }),
+      composite(page + dir, { curl: true }),
     ]);
     const current = curlSheet(now),
       next = curlSheet(upcoming);
@@ -1721,13 +2205,34 @@ async function thumbnail(n) {
     thumbs.set(n, hit);
     return hit;
   }
-  const p = await pdf.getPage(n),
+  const activeDocument = pdf;
+  if (!activeDocument) return null;
+  const pageResult = await withTimeout(activeDocument.getPage(n), PAGE_TIMEOUT);
+  if (!pageResult.ok) throw new PdfStalled(`thumbnail ${n}`);
+  const p = pageResult.value,
     vp = p.getViewport({ scale: 0.13 }),
     c = document.createElement("canvas");
   c.width = vp.width;
   c.height = vp.height;
-  await p.render({ canvasContext: c.getContext("2d"), viewport: vp }).promise;
+  const renderTask = p.render({
+    canvasContext: c.getContext("2d"),
+    viewport: vp,
+  });
+  const rendered = await withTimeout(renderTask.promise, RENDER_TIMEOUT);
+  if (!rendered.ok) {
+    try {
+      renderTask.cancel();
+    } catch {
+      /* already gone */
+    }
+    releaseCanvas(c);
+    throw new PdfStalled(`thumbnail ${n}`);
+  }
   const url = c.toDataURL("image/webp", 0.65);
+  releaseCanvas(c);
+  // A thumbnail that finished after the reader moved to another book used to
+  // land in the new book's cache, which showed the wrong page.
+  if (pdf !== activeDocument || !pdf) return url;
   thumbs.set(n, url);
   while (thumbs.size > 240) thumbs.delete(thumbs.keys().next().value);
   return url;
@@ -1997,7 +2502,9 @@ async function markTutorialSeen() {
 function bookCard(book, stateForBook, currentHash) {
   const total = book.pageCount || 1;
   const lastPage = Math.max(1, Math.min(total, stateForBook?.lastPage || 1));
-  const progress = Math.round((lastPage / total) * 100);
+  // Page one is the first page, not eight percent of the book. An unstarted
+  // book reads as unstarted.
+  const progress = lastPage <= 1 ? 0 : Math.round((lastPage / total) * 100);
   return `<article class="home-book${book.pdfHash === currentHash ? " current" : ""}" data-hash="${book.pdfHash}"><button class="home-book-open" data-open="${book.pdfHash}" aria-label="Open ${esc(book.title)}"><span class="home-book-cover"><img src="${book.cover}" alt="" loading="lazy"><span class="home-book-ring"></span></span><span class="home-book-body"><strong>${esc(book.title)}</strong><small title="${sources.keepsCopy(book.source) ? "A copy lives inside FlipVault" : `${esc(book.source?.name || book.sourceName || "The original file")} · read in place, nothing duplicated`}">${total} pages · ${sources.keepsCopy(book.source) ? `${Math.round((book.fileSize || 0) / 1024)} KB in the vault` : "linked · 0 KB copied"}</small><span class="home-progress"><span style="width:${progress}%"></span></span><small class="home-progress-label">${book.pdfHash === currentHash ? "Reading now" : lastPage > 1 ? `Page ${lastPage} of ${total} · ${progress}%` : "Not started"}</small></span></button><button class="home-book-remove" data-remove="${book.pdfHash}" aria-label="Remove ${esc(book.title)}" title="Remove from this device">${icon("trash-2")}</button></article>`;
 }
 
@@ -2019,7 +2526,7 @@ async function renderHome() {
   if (recent) {
     const total = recent.pageCount || 1;
     const lastPage = Math.max(1, Math.min(total, recentState?.lastPage || 1));
-    const progress = Math.round((lastPage / total) * 100);
+    const progress = lastPage <= 1 ? 0 : Math.round((lastPage / total) * 100);
     continueCard.hidden = false;
     continueCard.innerHTML = `<div class="continue-cover"><img src="${recent.cover}" alt=""></div><div class="continue-copy"><span class="eyebrow">${lastPage > 1 ? "PICK UP WHERE YOU LEFT OFF" : "START YOUR NEXT BOOK"}</span><h2>${esc(recent.title)}</h2><p>${lastPage > 1 ? `Page ${lastPage} of ${total} · ${progress}% read` : `${total} pages, waiting for you`}</p><span class="home-progress"><span style="width:${progress}%"></span></span></div><button id="homeContinueButton" class="primary">${lastPage > 1 ? "Continue reading" : "Start reading"}</button>`;
     $("#homeContinueButton").onclick = run(async () => {
@@ -2049,7 +2556,11 @@ async function renderHome() {
         event.stopPropagation();
         const hash = el.dataset.remove;
         const target = books.find((b) => b.pdfHash === hash);
-        if (book?.pdfHash === hash) {
+        // On the shelf the last book you read is not "being read": it is a card
+        // like any other, and refusing to remove it left no way to clear the
+        // device from the screen that lists it.
+        const onShelf = document.body.classList.contains("at-home");
+        if (book?.pdfHash === hash && !onShelf) {
           toast(
             "You are reading this book. Open another one before removing it.",
           );
@@ -2061,6 +2572,21 @@ async function renderHome() {
           )
         )
           return;
+        if (book?.pdfHash === hash) {
+          // Release the document before its file goes away.
+          clearTimeout(prefetchTimer);
+          thumbQueue.length = 0;
+          clearPageCache();
+          dropComposites();
+          thumbs.clear();
+          textCache.clear();
+          await retireDocument();
+          pdf = null;
+          book = null;
+          state = null;
+          ready = false;
+          rememberReader(null);
+        }
         await sources.forgetSource(hash);
         await store.remove("pdfFiles", hash);
         await renderHome();
@@ -2088,8 +2614,28 @@ function rememberReaderHash() {
 }
 
 async function showHome() {
-  if (state) await save();
+  if (state) await save().catch(() => {});
+  // Leaving the reader frees its bitmaps, its queue and — the part that made
+  // every tap on the shelf dead — its document.
+  clearTimeout(prefetchTimer);
+  thumbQueue.length = 0;
+  textCache.clear();
+  thumbs.clear();
+  clearPageCache();
+  dropComposites();
+  renderToken += 1;
+  searchToken += 1;
+  turning = false;
+  pendingNav = null;
+  gesture = null;
+  curl.cancel();
+  await retireDocument();
+  pdf = null;
+  book = null;
+  state = null;
+  ready = false;
   rememberReader(null);
+  setRailActive("library");
   document.body.classList.add("at-home");
   document.body.classList.remove("focus-mode", "focus-filmstrip");
   clearSelection();
@@ -2126,6 +2672,12 @@ async function openLastBook() {
 }
 
 function showClips() {
+  // The rail is on screen while the shelf is, and there is no book to have kept
+  // paperclips or highlights in yet.
+  if (!state || !book) {
+    toast("Open a book first — your notes live on its pages.");
+    return;
+  }
   const clips = [...state.paperclips].sort((a, b) => a.page - b.page);
   const highlights = Object.entries(state.textHighlights || {})
     .filter(([, items]) => items.length)
@@ -2170,6 +2722,10 @@ function showClips() {
   refreshIcons();
 }
 function showSearch() {
+  if (!pdf || !book) {
+    toast("Open a book first, then search inside it.");
+    return;
+  }
   const bar = $("#readerSearch");
   bar.hidden = false;
   document.body.classList.add("search-open");
@@ -2195,12 +2751,13 @@ function closeSearch() {
 }
 async function pageText(n) {
   if (!textCache.has(n)) {
-    const pdfPage = await pdf.getPage(n);
-    const content = await pdfPage.getTextContent();
-    textCache.set(n, {
-      items: content.items.filter((item) => typeof item.str === "string"),
-      text: canonicalPageText(content.items),
-    });
+    const chapter = await withTimeout(pdf.getPage(n), PAGE_TIMEOUT);
+    if (!chapter.ok) throw new PdfStalled(`text ${n}`);
+    const content = await chapter.value.getTextContent();
+    // The canonical string is all the reader ever asks for again; the PDF.js
+    // item array (one object per glyph run) was kept for every page and cost
+    // more than the text it described.
+    textCache.set(n, canonicalPageText(content.items));
   }
   return textCache.get(n);
 }
@@ -2256,6 +2813,7 @@ async function selectSearchHit() {
   updateSelectionActions();
 }
 async function searchBook(query) {
+  if (!pdf) return;
   const token = ++searchToken;
   searchQuery = query;
   searchHits = [];
@@ -2270,7 +2828,7 @@ async function searchBook(query) {
   $("#searchStatus").textContent = `Searching 0 / ${pdf.numPages}`;
   for (let n = 1; n <= pdf.numPages; n++) {
     if (token !== searchToken || activePdf !== pdf) return;
-    const { text } = await pageText(n);
+    const text = await pageText(n);
     for (const match of findTextMatches(text, query))
       searchHits.push({ page: n, ...match });
     $("#searchStatus").textContent =
@@ -2696,7 +3254,7 @@ function showLayout() {
     (el) =>
       (el.onclick = run(async () => {
         mode = el.dataset.mode;
-        cache.clear();
+        clearPageCache();
         $("#popover").hidden = true;
         await render();
       })),
@@ -3382,8 +3940,8 @@ async function prepareCurl(g) {
     activePdf = pdf;
   try {
     const [now, upcoming] = await Promise.all([
-      composite(page),
-      composite(page + g.dir),
+      composite(page, { curl: true }),
+      composite(page + g.dir, { curl: true }),
     ]);
     if (gesture !== g || pdf !== activePdf || page !== activePage) return;
     const current = curlSheet(now),
@@ -3592,7 +4150,7 @@ async function pointerEnd(e, cancel = false) {
       vx =
         (performance.now() - g.lastTime > 90 ? 0 : g.velocity) *
         (g.reverse ? -1 : 1),
-      progress = (curl.w - curl.p.x) / (2 * curl.w);
+      progress = turnProgress(curl.w, curl.p.x, g.reverse);
     const complete = completeTurn({
       canceled: cancel,
       interior: g.interior,
@@ -3670,7 +4228,7 @@ function leaveFocusMode() {
   $("#filmstrip").hidden = false;
   $("#focus").innerHTML = icon("maximize") + "<span>Focus mode</span>";
   refreshIcons();
-  cache.clear();
+  clearPageCache();
   render().catch(fail);
 }
 on("exitFocus", leaveFocusMode);
@@ -3718,29 +4276,36 @@ on("export", () => toggleMenu("export", showExport));
  * store a copy.
  */
 async function importFromPlatform() {
-  const startedAt = performance.now();
   let picks = [];
   try {
     picks = await sources.pickBookFiles({ multiple: true });
   } catch (error) {
+    // A picker that could not run is not a cancellation: the platform never
+    // showed one, so the WebView's own file chooser takes over. A picker the
+    // reader actually cancelled resolves to an empty list and stays quiet.
     console.warn("Platform picker failed, using the file chooser", error);
-  }
-  if (!picks.length) {
-    // A picker a person actually used takes seconds to answer. An instant empty
-    // answer means the platform never showed one, and a tap that does nothing
-    // is the one thing an import button must never do: fall back to the plain
-    // file chooser, which is a synchronous part of this same tap.
-    if (performance.now() - startedAt < 400) $("#pdfFile").click();
+    $("#pdfFile").click();
     return;
   }
+  if (!picks.length) return;
   for (let i = 0; i < picks.length; i += 1) {
     const pick = picks[i];
+    const linkable = pick.persisted !== false;
     try {
+      // A linked PDF never has to be pulled into memory: its fingerprint comes
+      // from three windows and PDF.js reads the pages it needs. Everything else
+      // (converted formats, non-seekable providers) still goes through a real
+      // file.
+      if (linkable && /\.pdf$/i.test(pick.name || "")) {
+        const done = await importLinkedPDF(pick, {
+          open: i === 0,
+          stay: i > 0,
+        });
+        if (done) continue;
+      }
       const file = await sources.fileFor(pick);
-      // A URI the platform refused to persist would be dead after a restart, so
-      // that single file is stored instead of linked.
       await importPDF(file, {
-        picked: pick.persisted === false ? null : pick,
+        picked: linkable ? pick : null,
         open: i === 0,
         stay: i > 0,
       });
@@ -3748,6 +4313,118 @@ async function importFromPlatform() {
       console.warn("Import failed", pick?.name, error);
       toast(`${pick?.name || "That file"} could not be added.`);
     }
+  }
+}
+
+/** A cover image for the shelf, rendered from page one. */
+async function coverFor(doc) {
+  const p = await doc.getPage(1),
+    vp = p.getViewport({ scale: 0.35 }),
+    c = document.createElement("canvas");
+  c.width = Math.max(1, Math.round(vp.width));
+  c.height = Math.max(1, Math.round(vp.height));
+  await p.render({ canvasContext: c.getContext("2d"), viewport: vp }).promise;
+  const cover = c.toDataURL("image/webp", 0.7);
+  releaseCanvas(c);
+  return cover;
+}
+
+/**
+ * Add a linked PDF by reading windows of it, never the whole file.
+ *
+ * Importing used to read the entire document twice: once to fingerprint it and
+ * draw a cover, then again to open it. Both steps work from a range transport
+ * now, and when the book is about to be opened the parsed document is handed to
+ * the reader instead of being thrown away. Returns false when this provider
+ * cannot be read in ranges, so the caller can fall back to a one-shot read.
+ */
+async function importLinkedPDF(pick, { open = false, stay = false } = {}) {
+  const reference = sources.referenceFrom(pick);
+  if (sources.keepsCopy(reference)) return false;
+  const info = await sources.rangeInfo(pick).catch(() => null);
+  if (!info) return false;
+  const reader = await sources.rangeReader(pick).catch(() => null);
+  if (!reader) return false;
+  showVeil(`Reading ${pick.name} on this device…`);
+  let doc = null;
+  let task = null;
+  try {
+    const parts = await reader.fingerprintParts(fingerprintWindows(info.size));
+    const hash = await fingerprintFromWindows(info.size, parts);
+    let existing = await store.get("pdfFiles", hash);
+    const { transport, failed, bind } = rangeTransportFor(reader);
+    lastOpenInfo = {
+      mode: "range",
+      disableAutoFetch: true,
+      disableStream: true,
+      size: info.size,
+    };
+    task = pdfjs.getDocument({
+      ...pdfOptions,
+      range: transport,
+      length: info.size,
+      disableAutoFetch: true,
+      disableStream: true,
+      worker: readerWorker(),
+    });
+    bind(task);
+    const opened = await withTimeout(
+      Promise.race([task.promise, failed]),
+      OPEN_TIMEOUT,
+    );
+    if (!opened.ok) {
+      reader.abort();
+      task.destroy().catch(() => {});
+      throw new PdfStalled("reading the book");
+    }
+    doc = opened.value;
+    if (!existing) {
+      existing = {
+        pdfHash: hash,
+        title: (pick.name || "Book.pdf").replace(/\.[^.]+$/, ""),
+        sourceName: pick.name,
+        sourceFormat: "pdf",
+        pageCount: doc.numPages,
+        fileSize: info.size,
+        cover: await coverFor(doc),
+        importedAt: Date.now(),
+        source: reference,
+      };
+      await sources.rememberSource(hash, reference, pick);
+      await store.put("pdfFiles", existing);
+    } else if (sources.keepsCopy(existing.source)) {
+      existing.source = reference;
+      delete existing.data;
+      await sources.rememberSource(hash, reference, pick);
+      await store.put("pdfFiles", existing);
+    }
+    if (open) {
+      // Hand the parsed document over: no second read, no second parse.
+      pendingDoc = { pdfHash: hash, doc, task, transport, reader };
+      doc = null;
+      task = null;
+      await openBook(existing);
+    } else {
+      // The catalog entry is complete; this document was only needed for its
+      // page count and cover.
+      await task.destroy().catch(() => {});
+      task = null;
+      doc = null;
+      if (!stay) await renderHome();
+    }
+    toast("Your book is ready. Make yourself at home.");
+    return true;
+  } catch (error) {
+    reader.abort();
+    if (task) await task.destroy().catch(() => {});
+    task = null;
+    doc = null;
+    // A provider that cannot seek, or one that stopped answering, is not a
+    // broken book: the caller reads it the old way instead.
+    console.warn("Range read unavailable, falling back", error);
+    return false;
+  } finally {
+    hideVeil();
   }
 }
 function startBookImport() {
@@ -3783,7 +4460,7 @@ on("focus", () => {
   } else leaveFocusMode();
   refreshIcons();
   setTimeout(() => {
-    cache.clear();
+    clearPageCache();
     render().catch(fail);
   }, 240);
 });
@@ -3794,7 +4471,7 @@ on("filmToggle", () => {
   $("#filmToggle").classList.toggle("active", !$("#filmstrip").hidden);
   centerFilmOnPage();
   setTimeout(() => {
-    cache.clear();
+    clearPageCache();
     render().catch(fail);
   }, 100);
 });
@@ -3815,8 +4492,14 @@ $("#vaultFile").onchange = run(async (e) => {
   if (!file) return;
   await save();
   await store.restoreVault(JSON.parse(await file.text()));
-  state = null;
-  await openBook(book);
+  // Restoring on the shelf means there is no book to reopen: this used to call
+  // openBook(undefined) and crash inside the relink dialog.
+  if (book) {
+    state = null;
+    await openBook(book);
+  } else {
+    await renderHome();
+  }
   $("#dialog").close();
   toast("Your reading history and notes have been restored.");
   e.target.value = "";
@@ -3874,7 +4557,7 @@ window.addEventListener("resize", () => {
   resizeTimer = setTimeout(() => {
     if (!pdf) return;
     syncFocusWithViewport();
-    cache.clear();
+    clearPageCache();
     dropComposites();
     render().catch(fail);
   }, 250);
@@ -3886,19 +4569,46 @@ window.addEventListener("beforeinstallprompt", (e) => {
 document.addEventListener("visibilitychange", () => {
   pageAudio.setBackgrounded(document.hidden);
   if (document.hidden) {
+    hiddenSince = Date.now();
     clearTimeout(saveTimer);
     save().catch(fail);
-  } else if (state) {
+    return;
+  }
+  if (state) {
     sessionStart = Date.now();
     baseSeconds = state.totalReadingTimeSeconds || 0;
   }
+  resumeFromBackground();
 });
+
+/**
+ * Coming back from hours in the background is where a suspended PDF.js worker
+ * shows up: the document is still open, and every request into it hangs. A
+ * short probe decides whether to carry on or rebuild, so the reader never sits
+ * behind "Preparing your pages…" after a cold return.
+ */
+function resumeFromBackground() {
+  const away = hiddenSince ? Date.now() - hiddenSince : 0;
+  hiddenSince = 0;
+  if (!pdf || !book) return;
+  if (document.body.classList.contains("at-home")) return;
+  const needsProbe = away >= RESUME_PROBE_AFTER || pdfStallSuspected;
+  if (!needsProbe) return;
+  pdfStallSuspected = false;
+  run(healStalledWorker)();
+}
 window.addEventListener("pagehide", () => {
   pageAudio.stop();
   save().catch(() => {});
 });
 setInterval(() => {
-  if (ready && !document.hidden) {
+  // Sitting on the shelf is not reading: this used to inflate the reading clock
+  // and write to IndexedDB every half minute while the app was untouched.
+  if (
+    ready &&
+    !document.hidden &&
+    !document.body.classList.contains("at-home")
+  ) {
     updateReadingStats();
     save().catch(fail);
   }
@@ -3966,6 +4676,7 @@ async function listenForSharedDocuments() {
   // honest when the reader comes back.
   App.addListener("appStateChange", ({ isActive }) => {
     if (!isActive) {
+      hiddenSince = Date.now();
       save().catch(() => {});
       return;
     }
@@ -3974,6 +4685,7 @@ async function listenForSharedDocuments() {
       baseSeconds = state.totalReadingTimeSeconds || 0;
     }
     rotateArtwork();
+    resumeFromBackground();
   }).catch(() => {});
 }
 
@@ -4131,3 +4843,43 @@ document.addEventListener(
 );
 document.addEventListener("keydown", wakeHUD);
 wakeHUD();
+
+/* ── diagnostics ─────────────────────────────────────────────────────────────
+ * Read-only handles to the live reader, and nothing else. They exist so the
+ * regression suites can wedge a worker on purpose (a `destroy()` that never
+ * settles, a `getPage()` that never answers) and prove the reader recovers,
+ * which is not something a test can arrange from outside. They are only
+ * installed when the URL asks for them (`?debug=1`) and change no behaviour. */
+if (/[?&]debug=1\b/.test(location.search)) {
+  window.__flipvault = {
+    get pdf() {
+      return pdf;
+    },
+    get pdfTask() {
+      return pdfTask;
+    },
+    get book() {
+      return book;
+    },
+    get state() {
+      return state;
+    },
+    get page() {
+      return page;
+    },
+    get lastOpen() {
+      return lastOpenInfo;
+    },
+    get veilVisible() {
+      return !$("#loading").hidden;
+    },
+    get atHome() {
+      return document.body.classList.contains("at-home");
+    },
+    openBook,
+    showHome,
+    go,
+    heal: () => healStalledWorker(),
+    probe: () => pdfAnswers(),
+  };
+}
