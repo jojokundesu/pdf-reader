@@ -2,9 +2,20 @@
 
 A private, offline reading room for Android and the browser. PDF pages retain their source rendering; supported ebooks, text and comic archives are converted locally into page-based reading copies.
 
-> **1.8.1 is the build to install.** It is signed with the same key as every FlipVault Pro release, so it updates in place and keeps your library. The optional **FlipVault Preview** APK is a separate install with its own library and cannot update FlipVault Pro.
+> **1.8.2 is the build to install.** It is signed with the same key as every FlipVault Pro release, so it updates in place and keeps your library. The optional **FlipVault Preview** APK is a separate install with its own library and cannot update FlipVault Pro.
 
-## What is new in 1.8.1 — the tap-to-import release
+## What is new in 1.8.2 — the cold-return release
+
+Two failures recorded on a 4 GB Android phone after hours in the background, plus the memory work that makes the second one impossible.
+
+- **Tapping a book on the shelf can no longer do nothing.** Leaving the reader kept its PDF.js document open. When Android had suspended that document's worker, opening the next book began by closing the old one — and closing a dead worker waits for a reply that never comes, so every tap on Home hung forever behind an invisible loader. Every PDF.js call now has a deadline, closing a document is bounded to 700 ms and a worker that misses it is terminated instead of waited for, and the "Preparing your pages…" veil is a real overlay that covers the shelf, so an open always shows feedback.
+- **A suspended worker heals itself.** Returning to a book after a long background trip probes the page engine once; if it does not answer within 1.8 s the worker is terminated, every cached bitmap is released and the book is reopened on the page you were on. Thumbnails and swipes that used to wait forever on a dead worker now recover with the page.
+- **Linked PDFs are no longer copied into memory.** The Android plugin gained `readRange(uri, offset, length)`, and linked books are opened through PDF.js's `PDFDataRangeTransport` with `disableAutoFetch` and `disableStream`. A 524-page PDF is read in windows of at most one chunk, never fetched whole, and importing no longer reads the file twice — the fingerprint comes from three windows and the parsed document is handed straight to the reader. Providers that cannot seek fall back to a one-shot read automatically.
+- **Room to breathe on a 4 GB phone.** Page rasters are capped at 8 MP on such devices, the fold's sheet is built at 1200 px instead of full resolution, and every evicted page now releases its canvas and its decoded page data. Leaving the reader frees all of it.
+- **The shelf stopped crashing.** Paperclips and search on a cold start explain themselves instead of throwing, restoring a vault with no book open returns to the shelf, the last-read book can be removed from the shelf, the rail highlights the room you are actually in, and "Not started" shows 0% instead of eight percent of page one.
+- **Smaller correctness fixes.** Backward edge-drags measured their progress with the forward formula, so a nudge completed the turn; the reading clock no longer ticks on the shelf; the Android auto-backup write no longer blocks opening a book; page text is cached as text, not as PDF.js item arrays; a book's title is escaped in the relink dialog; and a picker that cannot start now falls back to the file chooser while a picker the reader cancelled stays quiet.
+
+## What was new in 1.8.1 — the tap-to-import release
 
 Three field reports from a phone, each reproduced before it was fixed.
 

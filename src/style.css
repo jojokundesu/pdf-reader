@@ -161,11 +161,14 @@ button svg {
   margin-left: 76px;
 }
 .topbar {
-  height: 76px;
+  /* Phones with a notch report a top inset; the header used to sit under it. */
+  height: calc(76px + env(safe-area-inset-top));
+  padding-top: env(safe-area-inset-top);
   border-bottom: 1px solid var(--line);
   display: flex;
   align-items: center;
-  padding: 0 34px;
+  padding-left: 34px;
+  padding-right: 34px;
   gap: 38px;
 }
 .wordmark {
@@ -759,12 +762,18 @@ input[type="checkbox"] {
   color: #d6e8af;
   border-color: #cbdca144;
 }
+/* The veil belongs to the whole app, not to the reading stage: a book opened
+   from the shelf must show feedback on the shelf. It used to live inside
+   `#stage`, which `.at-home .stage` hides, so tapping a book on Home looked
+   like a tap that did nothing and invited more taps on top of it. It sits
+   above the chrome and below the toast (100); a `<dialog>` is in the browser's
+   top layer and therefore stays above it, which is what a modal wants. */
 .loading {
-  position: absolute;
+  position: fixed;
   inset: 0;
-  background: #172b2a80;
+  background: #172b2acc;
   backdrop-filter: blur(3px);
-  z-index: 18;
+  z-index: 90;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2670,7 +2679,8 @@ body {
   display: none;
   flex-direction: column;
   gap: 20px;
-  padding: 14px 0 48px;
+  padding: calc(14px + env(safe-area-inset-top)) 0
+    calc(48px + env(safe-area-inset-bottom));
 }
 .at-home .home {
   display: flex;

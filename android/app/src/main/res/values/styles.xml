@@ -27,5 +27,9 @@
         <item name="android:background">#000000</item>
         <item name="windowSplashScreenBackground">#000000</item>
         <item name="windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
+        <!-- Without this the app keeps the splash theme after the splash is
+             gone, which is where the missing status-bar and edge-to-edge
+             behaviour came from on Android 12+. -->
+        <item name="postSplashScreenTheme">@style/AppTheme.NoActionBar</item>
     </style>
 </resources>

@@ -52,18 +52,35 @@ export function remove(store, key) {
     tx.onerror = () => reject(tx.error);
   });
 }
-export async function fingerprint(buffer) {
-  const b = new Uint8Array(buffer),
-    size = new TextEncoder().encode(String(b.length)),
-    parts = [
-      size,
-      b.slice(0, 65536),
-      b.slice(
-        Math.max(0, Math.floor(b.length / 2) - 32768),
-        Math.floor(b.length / 2) + 32768,
-      ),
-      b.slice(Math.max(0, b.length - 65536)),
-    ];
+/**
+ * The three 64 KB windows a book's identity is taken from, in file order. A
+ * linked 100 MB PDF never has to be pulled through WebView memory to know which
+ * book it is: these three ranges are all the fingerprint reads.
+ */
+export function fingerprintWindows(size) {
+  const half = Math.floor(size / 2);
+  return [
+    { start: 0, length: Math.min(65536, size) },
+    {
+      start: Math.max(0, half - 32768),
+      length: Math.max(0, Math.min(65536, size - Math.max(0, half - 32768))),
+    },
+    { start: Math.max(0, size - 65536), length: Math.min(65536, size) },
+  ].map((window) => ({
+    ...window,
+    // The middle window is written as [half - 32 KB, half + 32 KB); clipping it
+    // to the file keeps short documents honest.
+    length: Math.max(0, Math.min(window.length, 65536, size - window.start)),
+  }));
+}
+/**
+ * Hash a book from the three windows rather than from its bytes: identical to
+ * hashing the whole file for the fingerprint's purposes, and the only way a
+ * range-only source can be identified at all.
+ */
+export async function fingerprintFromWindows(size, windows) {
+  const sizeBytes = new TextEncoder().encode(String(size));
+  const parts = [sizeBytes, ...windows];
   const joined = new Uint8Array(parts.reduce((a, p) => a + p.length, 0));
   let offset = 0;
   for (const p of parts) {
@@ -73,6 +90,17 @@ export async function fingerprint(buffer) {
   return [...new Uint8Array(await crypto.subtle.digest("SHA-256", joined))]
     .map((n) => n.toString(16).padStart(2, "0"))
     .join("");
+}
+export async function fingerprint(buffer) {
+  const b = new Uint8Array(buffer);
+  return fingerprintFromWindows(b.length, [
+    b.slice(0, 65536),
+    b.slice(
+      Math.max(0, Math.floor(b.length / 2) - 32768),
+      Math.floor(b.length / 2) + 32768,
+    ),
+    b.slice(Math.max(0, b.length - 65536)),
+  ]);
 }
 export async function download(data, name, type = "application/json") {
   if (Capacitor.isNativePlatform()) {
