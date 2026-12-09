@@ -2079,6 +2079,9 @@ async function paintPages(token) {
 }
 let pendingNav = null;
 async function go(n, animate = false, playSound = true) {
+  // A navigation can be queued (a swipe mid-turn, a reference jump) and arrive
+  // after the reader has gone Home, where there is no document to navigate.
+  if (!pdf) return;
   n = Math.max(1, Math.min(pdf.numPages, Math.round(n)));
   if (!Number.isFinite(n)) return;
   if (turning) {
@@ -2103,7 +2106,7 @@ async function go(n, animate = false, playSound = true) {
   centerFilmOnPage("smooth");
 }
 async function turn(dir) {
-  if (turning || page + dir < 1 || page + dir > pdf.numPages) return;
+  if (!pdf || turning || page + dir < 1 || page + dir > pdf.numPages) return;
   turning = true;
   try {
     const [now, upcoming] = await Promise.all([
@@ -2131,7 +2134,7 @@ async function turn(dir) {
       .finally(() => {
         const nextNav = pendingNav;
         pendingNav = null;
-        if (nextNav && nextNav !== page) go(nextNav, true);
+        if (nextNav && nextNav !== page && pdf) go(nextNav, true).catch(fail);
       });
     curl.release(true, () => {});
   } catch (e) {
@@ -2183,6 +2186,7 @@ function renderPageClips(el, n) {
   });
 }
 function renderTabs() {
+  if (!pdf || !state) return;
   $("#edgeTabs").innerHTML = state.paperclips
     .map(
       (c) =>
@@ -2283,6 +2287,7 @@ function centerFilmOnPage(behavior = "auto") {
   strip.scrollTo({ left: Math.max(0, target), behavior });
 }
 function buildFilm() {
+  if (!pdf) return;
   filmObserver?.disconnect();
   $("#filmstrip").innerHTML = Array.from(
     { length: pdf.numPages },
@@ -2614,7 +2619,15 @@ function rememberReaderHash() {
 }
 
 async function showHome() {
+  // Leaving the reader is an open in its own right: a tap on a book while the
+  // shelf is arriving must win, and this teardown must not then undress it.
+  const token = ++openToken;
+  // Clear the session marker before anything is awaited: the shelf is on
+  // screen the moment `.at-home` appears, and a WebView that reloads at that
+  // instant must not resume the book the reader has just left.
+  rememberReader(null);
   if (state) await save().catch(() => {});
+  if (token !== openToken) return;
   // Leaving the reader frees its bitmaps, its queue and — the part that made
   // every tap on the shelf dead — its document.
   clearTimeout(prefetchTimer);
@@ -2630,11 +2643,11 @@ async function showHome() {
   gesture = null;
   curl.cancel();
   await retireDocument();
+  if (token !== openToken) return;
   pdf = null;
   book = null;
   state = null;
   ready = false;
-  rememberReader(null);
   setRailActive("library");
   document.body.classList.add("at-home");
   document.body.classList.remove("focus-mode", "focus-filmstrip");
@@ -3632,6 +3645,7 @@ async function showReference(n) {
   refreshIcons();
 }
 function updateReadingStats() {
+  if (!pdf) return;
   const seconds = baseSeconds + Math.floor((Date.now() - sessionStart) / 1000),
     minutes = Math.floor(seconds / 60),
     eta =

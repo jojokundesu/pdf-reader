@@ -83,6 +83,30 @@ async function settle(p) {
     null,
     { timeout: 40000 },
   );
+  // The veil is a full-screen overlay now: it is down before the app resumes a
+  // book and up again while that book opens, so "hidden" seen once proves
+  // nothing. Wait until it stays down.
+  await p.waitForTimeout(250);
+  await p.waitForFunction(
+    () => document.querySelector("#loading")?.hidden,
+    null,
+    { timeout: 40000 },
+  );
+}
+/**
+ * Click something that lives under the veil, waiting for the veil to settle
+ * instead of losing 30 seconds to an intercepted click.
+ */
+async function tapUnder(p, selector) {
+  await p.waitForFunction(() => document.querySelector("#loading")?.hidden);
+  await p.waitForTimeout(200);
+  await p
+    .locator(selector)
+    .click({ timeout: 15000 })
+    .catch(async () => {
+      await settle(p);
+      await p.locator(selector).click({ timeout: 15000 });
+    });
 }
 
 // ─── the Android picker, which is how a phone adds a book ──────────────────
@@ -508,10 +532,11 @@ try {
       timeout: 30000,
     },
   );
-  await p.waitForTimeout(2400);
+  await settle(p);
+  await p.waitForTimeout(1600);
   await p.mouse.click(196, 420);
   await p.waitForTimeout(600);
-  await p.locator("#clipsTop").click();
+  await tapUnder(p, "#clipsTop");
   await p.waitForTimeout(700);
   const notes = await p.evaluate(() => ({
     open: !document.querySelector("#drawer").hidden,
