@@ -319,10 +319,15 @@ async function readableHandle(handle) {
 export async function readRange(record, offset, length) {
   const reference = referenceOf(record);
   if (reference?.kind === "handle") {
-    if (!record?.pdfHash) throw new RangeUnavailable("no-handle");
+    // The record may carry the handle itself (a session that just picked the
+    // file); the hash lookup is only the fallback for a stored reference.
+    const sourceHandle =
+      record?.handle ||
+      (record?.pdfHash ? await handleFor(record.pdfHash) : null);
+    if (!sourceHandle) throw new RangeUnavailable("no-handle");
     // A handle whose permission was revoked is a book that needs relinking,
     // not a provider that cannot seek.
-    const handle = await readableHandle(await handleFor(record.pdfHash));
+    const handle = await readableHandle(sourceHandle);
     try {
       const file = await handle.getFile();
       return new Uint8Array(
@@ -358,7 +363,8 @@ export async function sourceSize(record) {
   if (keepsCopy(reference)) return record?.data?.byteLength || 0;
   if (reference.kind === "handle") {
     const handle = await readableHandle(
-      record?.pdfHash ? await handleFor(record.pdfHash) : null,
+      record?.handle ||
+        (record?.pdfHash ? await handleFor(record.pdfHash) : null),
     );
     try {
       return (await handle.getFile()).size;

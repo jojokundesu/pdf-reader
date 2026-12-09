@@ -189,7 +189,7 @@ export function validateState(s) {
     bad();
   if (
     s.readingMode !== undefined &&
-    !["auto", "single", "spread"].includes(s.readingMode)
+    !["auto", "single", "spread", "scroll"].includes(s.readingMode)
   )
     bad();
   if (

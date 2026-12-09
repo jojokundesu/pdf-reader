@@ -225,3 +225,21 @@ test("the fold's back face uses the paper it is given", () => {
   assert.equal(style, "#0d1210");
   curl.cancel();
 });
+
+// ─── 1.9: a grab near the spine cannot swing the ceiling ────────────────────
+
+test("a horizontal grab on a tall page keeps the crease level", () => {
+  const curl = new PageCurl(fakeCanvas());
+  // A webtoon panel: 800 × 2400. The old bound was 12 % of the page height
+  // (288 px), so pulling one pixel sideways let the fold point run to the top
+  // of the sheet and the page appeared to fold in half diagonally.
+  const sheet = { width: 800, height: 2400 };
+  globalThis.requestAnimationFrame = () => 1;
+  curl.begin(sheet, sheet, 0, false, { pageWidth: 800 });
+  curl.move({ x: 800 - 1, y: 0 });
+  assert.ok(
+    Math.abs(curl.p.y - curl.c.y) <= 16,
+    `the crease moved ${Math.round(curl.p.y - curl.c.y)} px vertically`,
+  );
+  curl.cancel();
+});

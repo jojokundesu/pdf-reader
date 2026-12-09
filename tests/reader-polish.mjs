@@ -1220,22 +1220,20 @@ try {
       )
     )
       pass("a fresh install defaults to the candlelit stacks and the oak desk");
-    await p.evaluate(async () => {
-      const db = await new Promise((resolve, reject) => {
-        const request = indexedDB.open("FlipVaultDB");
-        request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(request.error);
-      });
-      await new Promise((resolve, reject) => {
-        const tx = db.transaction("settings", "readwrite");
-        tx.objectStore("settings").put(
-          { images: [], home: null, reader: null, rotate: false },
-          "backgroundLibrary",
-        );
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error);
-      });
-    });
+    // "No background" is a choice, not an absence: it is made the way a reader
+    // makes it, by tapping the tile, and it has to survive a restart.
+    await p.locator("#focusTools").click();
+    await p.locator("#toolBackground").click();
+    await p.waitForFunction(() => document.querySelector("#dialog")?.open);
+    await p.locator("#backgroundGrid .background-none").click();
+    await p.waitForTimeout(250);
+    // The library keeps its own choice, so it gets its own "No background".
+    await p.locator("#artworkForHome").click();
+    await p.waitForFunction(() => document.querySelector("#dialog")?.open);
+    await p.locator("#backgroundGrid .background-none").click();
+    await p.waitForTimeout(250);
+    await p.locator("#closeBackgrounds").click();
+    await p.waitForTimeout(250);
     await p.reload();
     await settle(p);
     await p.waitForTimeout(900);
