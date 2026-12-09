@@ -199,6 +199,14 @@ public class SourceFilesPlugin extends Plugin {
                     call.resolve(out);
                 }
             }
+        } catch (java.io.FileNotFoundException missing) {
+            // The file is gone: that is a book to relink, not a provider that
+            // cannot seek, and the two answers take different paths in the app.
+            Log.d(TAG, "readRange missing " + raw + ": " + missing.getMessage());
+            call.reject("That file is no longer on this device", "SOURCE_MISSING");
+        } catch (SecurityException denied) {
+            Log.d(TAG, "readRange denied " + raw + ": " + denied.getMessage());
+            call.reject("FlipVault no longer has permission to read this file", "SOURCE_PERMISSION");
         } catch (Exception error) {
             Log.d(TAG, "readRange failed for " + raw + ": " + error.getMessage());
             call.reject("This file cannot be read in ranges", "RANGE_UNSUPPORTED");

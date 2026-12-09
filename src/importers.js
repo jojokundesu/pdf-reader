@@ -76,7 +76,13 @@ function checkArchive(zip) {
   return entries;
 }
 function normalizeZipPath(base, href) {
-  const clean = decodeURIComponent(href.split("#")[0].split("?")[0]);
+  const raw = href.split("#")[0].split("?")[0];
+  let clean = raw;
+  try {
+    clean = decodeURIComponent(raw);
+  } catch {
+    /* an entry name is allowed to contain a literal percent sign */
+  }
   const parts = (base ? `${base}/${clean}` : clean).split("/");
   const out = [];
   for (const part of parts) {
@@ -94,8 +100,11 @@ function documentBlocks(markup) {
     )
     .forEach((n) => n.remove());
   const blocks = [];
-  const add = (node, kind = "body") => {
-    const text = (node.textContent || "").replace(/\s+/g, " ").trim();
+  const add = (node, kind = "body") => addText(node?.textContent || "", kind);
+  const addText = (value, kind = "body") => {
+    const text = String(value || "")
+      .replace(/\s+/g, " ")
+      .trim();
     if (text) blocks.push({ text, kind });
   };
   const walk = (node) => {
@@ -118,7 +127,10 @@ function documentBlocks(markup) {
       )
         add(child, tag === "pre" ? "pre" : "body");
       else if (tag === "img" && child.getAttribute("alt"))
-        add(child.getAttribute("alt"), "caption");
+        // An alt attribute is a string; add() expects a node and called
+        // textContent on it, so every captioned image threw and took the
+        // whole HTML import down with it.
+        addText(child.getAttribute("alt"), "caption");
       else if (["br", "hr"].includes(tag)) continue;
       else if (
         child.querySelector(
@@ -458,6 +470,8 @@ async function rasterImage(bytes, name = "page.png") {
         0.88,
       ),
     );
+    canvas.width = 1;
+    canvas.height = 1;
     return { bytes: new Uint8Array(encoded), type: jpeg ? "jpeg" : "png" };
   } finally {
     bitmap.close();
@@ -603,6 +617,11 @@ async function importDjvu(file, sourceData) {
         height = h * scale;
       const pdfPage = doc.addPage([width, height]);
       pdfPage.drawImage(image, { x: 0, y: 0, width, height });
+      // The page's pixels are inside the PDF now; a 2000-page scan cannot keep
+      // every temporary canvas and every decoded DjVu page alive until the end.
+      canvas.width = 1;
+      canvas.height = 1;
+      sourcePage.free?.();
       if (i % 3 === 2) await new Promise((resolve) => setTimeout(resolve, 0));
     }
     const title = safeTitle(file.name);

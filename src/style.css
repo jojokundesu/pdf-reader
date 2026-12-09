@@ -354,6 +354,14 @@ h1 {
   padding: 28px 40px 45px;
   overscroll-behavior: contain;
 }
+/* A dark paper theme must not sit on a cream-coloured page box: the paper's
+   own edge showed as a white line at every fold. */
+:root[data-theme="dark"] .page,
+:root[data-theme="cream"] .page,
+:root[data-theme="mocha"] .page,
+:root[data-theme="slate"] .page {
+  background: #14110e;
+}
 .book-surface {
   position: relative;
   display: flex;
@@ -590,10 +598,13 @@ h1 {
   font-size: 7px;
 }
 #curlCanvas {
+  /* Placed by PageCurl.begin(): a forward fold covers the half of the surface
+     left of the page, a backward fold the half right of it. Pinning it to
+     `right: 0` here clipped every backward curl off the canvas edge. */
   position: absolute;
   z-index: 12;
-  right: 0;
   top: 0;
+  left: 0;
   width: calc(var(--page-w) * 2);
   height: var(--page-h);
   pointer-events: none;
@@ -1530,8 +1541,10 @@ textarea {
     height: 39px;
   }
   .topbar {
-    height: 65px;
-    padding: 0 20px;
+    /* The media query used to win over the base rule's inset and put the
+       header under the notch on every phone. */
+    height: calc(65px + env(safe-area-inset-top));
+    padding: env(safe-area-inset-top) 20px 0;
     gap: 20px;
   }
   .wordmark {
@@ -1693,8 +1706,8 @@ textarea {
     padding-bottom: 55px;
   }
   .topbar {
-    height: 61px;
-    padding: 0 18px;
+    height: calc(61px + env(safe-area-inset-top));
+    padding: env(safe-area-inset-top) 18px 0;
     gap: 10px;
   }
   .wordmark {
@@ -1961,6 +1974,11 @@ textarea {
   opacity: 0;
   transition: opacity 0.4s;
 }
+/* The fold canvas is two pages wide and hangs off the page on either side; it
+   is an overlay, not content, and must never turn into a horizontal scrollbar. */
+.book-viewport:not(.zoomed) {
+  overflow: hidden;
+}
 .book-viewport:has(.book-surface[style*="--zoom: 2"]),
 .book-viewport:has(.book-surface[style*="--zoom: 3"]),
 .book-viewport:has(.book-surface[style*="--zoom: 4"]) {
@@ -1981,18 +1999,10 @@ textarea {
   height: calc(var(--page-h, 500px) * 0.2);
   width: 1px;
 }
-:root[data-theme="sepia"] #curlCanvas {
-  filter: sepia(0.45);
-}
-:root[data-theme="dark"] #curlCanvas {
-  filter: invert(0.9) hue-rotate(180deg);
-}
-:root[data-theme="dark"] .preserve-images #curlCanvas {
-  filter: none;
-}
-:root[data-theme="ink"] #curlCanvas {
-  filter: grayscale(1) contrast(1.35);
-}
+/* The fold is filtered in canvas while its composite is drawn (see
+   themeFilter()), so the sheet and the page it lifts from always agree. The old
+   rules here covered sepia, dark and ink only, and inverted the fold's own
+   shadows: cream, mocha and slate flashed a pure-white page on every turn. */
 
 .studio #studioUndo,
 .studio #studioRedo {
@@ -2679,8 +2689,9 @@ body {
   display: none;
   flex-direction: column;
   gap: 20px;
-  padding: calc(14px + env(safe-area-inset-top)) 0
-    calc(48px + env(safe-area-inset-bottom));
+  /* The top bar already carries the top inset; padding .home by it as well
+     pushed the shelf a notch too far down. */
+  padding: 14px 0 calc(48px + env(safe-area-inset-bottom));
 }
 .at-home .home {
   display: flex;

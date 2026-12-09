@@ -196,26 +196,38 @@ class PdfStalled extends Error {
 // One worker for the reader, created on demand so it can be terminated and
 // replaced without reloading the app. A terminated worker never blocks: its
 // destroy() does not wait for a reply that will not come.
+/**
+ * A worker belongs to a document, not to the app.
+ *
+ * There used to be one shared worker. Opening a book therefore posted its
+ * `getDocument` to a worker that might still be chewing on the previous book
+ * (or suspended with it), and — worse — the *previous* book's destroy timeout
+ * called `killWorker()`, which terminated the worker the *new* book was already
+ * reading through. Each open now gets its own worker, and a teardown can only
+ * ever terminate its own.
+ */
 let pdfWorker = null;
 function readerWorker() {
-  if (pdfWorker === null) {
-    try {
-      pdfWorker = new pdfjs.PDFWorker({ name: "flipvault-reader" });
-    } catch {
-      pdfWorker = null;
-      return undefined;
-    }
-  }
-  return pdfWorker || undefined;
-}
-function killWorker() {
-  const worker = pdfWorker;
-  pdfWorker = null;
   try {
-    worker?.destroy();
+    return new pdfjs.PDFWorker({ name: "flipvault-reader" }) || undefined;
+  } catch {
+    return undefined;
+  }
+}
+/** Terminate a worker that nothing is reading through any more. */
+function retireWorker(worker) {
+  if (!worker) return;
+  try {
+    worker.destroy();
   } catch {
     /* already gone */
   }
+  if (pdfWorker === worker) pdfWorker = null;
+}
+/** Terminate the live document's worker. Terminating never waits for a reply. */
+function killWorker() {
+  retireWorker(pdfWorker);
+  pdfWorker = null;
 }
 
 /** Hand a canvas's backing store back now instead of at the next GC. */
@@ -484,30 +496,55 @@ async function importPDF(
     const copyStored = sources.keepsCopy(reference);
     let existing = await store.get("pdfFiles", hash);
     if (!existing) {
-      const doc = await pdfjs.getDocument({
-        ...pdfOptions,
-        data: buffer.slice(0),
-      }).promise;
-      const p = await doc.getPage(1),
-        vp = p.getViewport({ scale: 0.35 }),
+      // A cover is a nice-to-have: it gets the same deadline as an open, and
+      // the document and the canvas are released on every path out of here.
+      const worker = readerWorker();
+      let doc = null,
+        cover = null,
+        c = null;
+      try {
+        const opened = await withTimeout(
+          pdfjs.getDocument({
+            ...pdfOptions,
+            data: buffer.slice(0),
+            worker,
+          }).promise,
+          OPEN_TIMEOUT,
+        );
+        if (!opened.ok) throw opened.error || new PdfStalled("reading a cover");
+        doc = opened.value;
+        const pageResult = await withTimeout(doc.getPage(1), PAGE_TIMEOUT);
+        if (!pageResult.ok)
+          throw pageResult.error || new PdfStalled("reading a cover");
+        const p = pageResult.value,
+          vp = p.getViewport({ scale: 0.35 });
         c = document.createElement("canvas");
-      c.width = vp.width;
-      c.height = vp.height;
-      await p.render({ canvasContext: c.getContext("2d"), viewport: vp })
-        .promise;
+        c.width = vp.width;
+        c.height = vp.height;
+        const painted = await withTimeout(
+          p.render({ canvasContext: c.getContext("2d"), viewport: vp }).promise,
+          RENDER_TIMEOUT,
+        );
+        if (!painted.ok)
+          throw painted.error || new PdfStalled("painting a cover");
+        cover = c.toDataURL("image/webp", 0.7);
+      } finally {
+        releaseCanvas(c);
+        await doc?.destroy?.().catch(() => {});
+        retireWorker(worker);
+      }
       existing = {
         pdfHash: hash,
         title: imported.title || file.name.replace(/\.[^.]+$/, ""),
         sourceName: file.name,
         sourceFormat: imported.format || "pdf",
-        pageCount: doc.numPages,
+        pageCount: doc?.numPages || 0,
         fileSize: file.size,
-        cover: c.toDataURL("image/webp", 0.7),
+        cover,
         importedAt: Date.now(),
         source: reference,
       };
       if (copyStored) existing.data = buffer;
-      await doc.destroy();
       await sources.rememberSource(hash, reference, picked);
       await store.put("pdfFiles", existing);
     } else if (!copyStored && sources.keepsCopy(existing.source)) {
@@ -556,16 +593,19 @@ async function offerRelink(b, error) {
       return;
     }
     if (!picks.length) return;
-    const file = await sources.fileFor(picks[0]);
-    const data = await file.arrayBuffer();
-    if ((await store.fingerprint(data)) !== b.pdfHash) {
+    const hash = await fingerprintPick(picks[0]).catch(() => null);
+    if (hash !== b.pdfHash) {
       toast("That is a different book. Import it separately to keep both.");
       return;
     }
     const reference = sources.referenceFrom(picks[0]);
     const updated = { ...b, source: reference };
-    if (sources.keepsCopy(reference)) updated.data = data;
-    else delete updated.data;
+    // Only a reference that could not be made durable needs a second copy in
+    // the vault; a linked file is read from where it already is.
+    if (sources.keepsCopy(reference)) {
+      const file = await sources.fileFor(picks[0]);
+      updated.data = await file.arrayBuffer();
+    } else delete updated.data;
     await sources.rememberSource(b.pdfHash, reference, picks[0]);
     await store.put("pdfFiles", updated);
     await openBook(updated);
@@ -604,9 +644,7 @@ async function linkStoredBook(record) {
   }
   if (!picks.length) return false;
   const pick = picks[0];
-  const file = await sources.fileFor(pick);
-  const data = await file.arrayBuffer();
-  if ((await store.fingerprint(data)) !== record.pdfHash) {
+  if ((await fingerprintPick(pick).catch(() => null)) !== record.pdfHash) {
     toast("That is a different file. Nothing was changed.");
     return false;
   }
@@ -659,8 +697,8 @@ async function healStalledWorker() {
     const target = book,
       atPage = page;
     toast("Reconnecting to your book…");
-    killWorker();
     await retireDocument();
+    killWorker();
     clearPageCache();
     dropComposites();
     thumbs.clear();
@@ -739,13 +777,14 @@ async function loadBookDocument(b) {
       reader = await sources.rangeReader(b);
       if (reader) {
         const { transport, failed, bind } = rangeTransportFor(reader);
+        const worker = readerWorker();
         const task = pdfjs.getDocument({
           ...pdfOptions,
           range: transport,
           length: info.size,
           disableAutoFetch: true,
           disableStream: true,
-          worker: readerWorker(),
+          worker,
         });
         bind(task);
         const opened = await withTimeout(
@@ -755,7 +794,7 @@ async function loadBookDocument(b) {
         if (!opened.ok) {
           reader.abort();
           task.destroy().catch(() => {});
-          killWorker();
+          retireWorker(worker);
           if (opened.error instanceof Error) throw opened.error;
           throw new PdfStalled("opening the book");
         }
@@ -770,6 +809,7 @@ async function loadBookDocument(b) {
           task,
           transport,
           reader,
+          worker,
           mode: "range",
         };
       }
@@ -782,15 +822,16 @@ async function loadBookDocument(b) {
     }
   }
   const bytes = await sources.readBookBytes(b);
+  const worker = readerWorker();
   const task = pdfjs.getDocument({
     ...pdfOptions,
     data: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes),
-    worker: readerWorker(),
+    worker,
   });
   const opened = await withTimeout(task.promise, OPEN_TIMEOUT);
   if (!opened.ok) {
     task.destroy().catch(() => {});
-    killWorker();
+    retireWorker(worker);
     if (opened.error instanceof Error) throw opened.error;
     throw new PdfStalled("opening the book");
   }
@@ -804,12 +845,14 @@ async function loadBookDocument(b) {
     task,
     transport: null,
     reader: null,
+    worker,
     mode: "bytes",
   };
 }
 
 /** Drop everything that was true of the book that is leaving the stage. */
 function resetReaderRuntime() {
+  ready = false;
   turning = false;
   pendingNav = null;
   gesture = null;
@@ -846,22 +889,34 @@ function clearPageCache() {
  */
 async function retireDocument() {
   const dyingTask = pdfTask,
-    dyingDoc = pdf;
+    dyingDoc = pdf,
+    dyingReader = pdfReader,
+    dyingWorker = pdfWorker;
   pdf = null;
   pdfTask = null;
   pdfTransport = null;
   pdfReader = null;
-  if (!dyingDoc && !dyingTask) return true;
+  if (pdfWorker === dyingWorker) pdfWorker = null;
+  // A range reader that is still queued behind the transport must let go of
+  // its chunk buffer and its file descriptor now, not when the GC notices.
+  try {
+    dyingReader?.abort?.();
+  } catch {
+    /* already closed */
+  }
+  if (!dyingDoc && !dyingTask) {
+    retireWorker(dyingWorker);
+    return true;
+  }
   const teardown = (async () => {
     if (dyingTask?.destroy) await dyingTask.destroy();
     else if (dyingDoc?.destroy) await dyingDoc.destroy();
   })().catch(() => {});
   const settled = await withTimeout(teardown, DESTROY_TIMEOUT);
-  if (!settled.ok) {
-    killWorker();
-    return false;
-  }
-  return true;
+  // Only this document's worker: a timeout here used to terminate whichever
+  // worker happened to be current, which was the new book's.
+  retireWorker(dyingWorker);
+  return settled.ok;
 }
 
 /** Rail and toolbar state: exactly one of library / reading room is active. */
@@ -902,10 +957,8 @@ async function openBook(b, { atPage = 0, heal = false } = {}) {
       loaded = await loadBookDocument(b);
     }
   } catch (error) {
-    if (token !== openToken) {
-      hideVeil();
-      return;
-    }
+    // A stale open owns no veil: the newer tap that superseded it does.
+    if (token !== openToken) return;
     hideVeil();
     if (error instanceof sources.SourceUnavailable) {
       await offerRelink(b, error);
@@ -922,13 +975,14 @@ async function openBook(b, { atPage = 0, heal = false } = {}) {
     return;
   }
   if (token !== openToken) {
-    // A newer tap owns the stage now; this document is not wanted.
+    // A newer tap owns the stage now; this document is not wanted, and neither
+    // is its worker. The veil belongs to that newer tap until it is done.
     try {
       loaded.task?.destroy?.();
     } catch {
       /* already gone */
     }
-    hideVeil();
+    retireWorker(loaded.worker);
     return;
   }
   // From here the open is committed. A failure inside it must still leave the
@@ -942,6 +996,7 @@ async function openBook(b, { atPage = 0, heal = false } = {}) {
     pdfTask = loaded.task || null;
     pdfTransport = loaded.transport || null;
     pdfReader = loaded.reader || null;
+    pdfWorker = loaded.worker || null;
     state = (await store.get("readingState", b.pdfHash)) || getState(b.pdfHash);
     state.textHighlights ??= {};
     page = atPage
@@ -1114,7 +1169,12 @@ async function getPageCanvas(n, scaleBoost = zoom) {
         /* already gone */
       }
       releaseCanvas(c);
-      throw new PdfStalled(`page ${n}`);
+      // Zooming mid-render cancels the superseded task. That is the reader
+      // being fast, not the worker being dead: returning null says "no sheet"
+      // without raising a false alarm that used to trigger a worker heal.
+      if (isCancellation(rendered.error)) return null;
+      if (rendered.timedOut) throw new PdfStalled(`page ${n}`);
+      throw rendered.error || new PdfStalled(`page ${n}`);
     }
     const entry = {
       canvas: c,
@@ -1142,6 +1202,13 @@ async function getPageCanvas(n, scaleBoost = zoom) {
   } finally {
     if (pageRenders.get(key) === task) pageRenders.delete(key);
   }
+}
+/** PDF.js's way of saying "you cancelled me", under a stable name. */
+function isCancellation(error) {
+  return (
+    error?.name === "RenderingCancelledException" ||
+    /cancell?ed/i.test(String(error?.message || error))
+  );
 }
 function drawClips(ctx, n, w, h) {
   for (const c of state.paperclips.filter((c) => c.page === n)) {
@@ -1194,6 +1261,53 @@ function dropComposites() {
   for (const item of composites.values()) releaseCanvas(item.canvas);
   composites.clear();
 }
+/**
+ * The filter that turns a rendered page into the reader's paper.
+ *
+ * The reader's own page canvas is filtered by CSS. The fold is a canvas of its
+ * own, so it used to be filtered separately — and cream, mocha and slate had no
+ * rule at all, which flashed a blinding white page on every flip in the three
+ * themes people read at night in. The same filter is now applied while the fold
+ * composite is drawn, so the sheet and the page it lifts from always match.
+ */
+function themeFilter() {
+  if (theme === "dark") {
+    if (document.body.classList.contains("preserve-images")) return "none";
+    return "invert(1) hue-rotate(180deg)";
+  }
+  if (theme === "cream")
+    return "invert(0.92) sepia(0.65) saturate(1.35) hue-rotate(-12deg) brightness(1.04) contrast(0.98)";
+  if (theme === "mocha")
+    return "invert(0.86) sepia(0.85) saturate(1.7) hue-rotate(-20deg) brightness(0.8) contrast(1.02)";
+  if (theme === "slate")
+    return "invert(0.86) sepia(0.4) saturate(1.2) hue-rotate(180deg) brightness(1) contrast(1.02)";
+  if (theme === "sepia")
+    return "sepia(0.5) saturate(1.12) contrast(1.04) brightness(0.95)";
+  if (theme === "ink") return "grayscale(1) contrast(1.35)";
+  return "none";
+}
+/** How much light the fold's sheen may reflect for this paper. */
+function themeSheen() {
+  if (theme === "dark" || theme === "slate") return 0.16;
+  if (theme === "cream" || theme === "mocha") return 0.28;
+  return 0.65;
+}
+/** The back of a lifted sheet: paper, in whatever shade this reader uses. */
+function themePaper() {
+  if (theme === "dark" || theme === "slate") return "#0d1210";
+  if (theme === "cream" || theme === "mocha") return "#171310";
+  if (theme === "sepia") return "#f3e7d2";
+  if (theme === "ink") return "#f2f2ef";
+  return "#fdfbf7";
+}
+/** Canvas 2D filters need Chromium 52; an older WebView falls back to CSS. */
+const canvasFilterSupport = (() => {
+  try {
+    return "filter" in document.createElement("canvas").getContext("2d");
+  } catch {
+    return false;
+  }
+})();
 function annotationStamp(n) {
   if (!state) return "0";
   const marks = (state.textHighlights?.[n] || []).map(
@@ -1204,7 +1318,7 @@ function annotationStamp(n) {
     .map(
       (c) => `${c.id}:${c.edge}:${c.color}:${Math.round(c.position * 1000)}`,
     );
-  return `${marks.join("|")}#${clips.join("|")}`;
+  return `${marks.join("|")}#${clips.join("|")}@${theme}:${document.body.classList.contains("preserve-images") ? "img" : "flat"}`;
 }
 async function composite(n, { curl: forCurl = false } = {}) {
   const e = await getPageCanvas(n);
@@ -1224,7 +1338,12 @@ async function composite(n, { curl: forCurl = false } = {}) {
   c.height = Math.max(1, Math.round(e.canvas.height * scale));
   const ctx = c.getContext("2d");
   ctx.imageSmoothingQuality = "medium";
+  const filter = forCurl && canvasFilterSupport ? themeFilter() : "none";
+  if (filter !== "none") ctx.filter = filter;
   ctx.drawImage(e.canvas, 0, 0, c.width, c.height);
+  // Highlights are drawn the way the reader sees them: the page's text layer
+  // and highlights are siblings of the canvas on screen, never filtered.
+  ctx.filter = "none";
   drawTextHighlights(ctx, n, c.width, c.height);
   drawClips(ctx, n, c.width, c.height);
   const previous = composites.get(key);
@@ -1348,9 +1467,12 @@ async function renderTextLayer(n, entry, container) {
   container.style.setProperty("--scale-factor", cssScale);
   textJobs += 1;
   try {
-    const content = await entry.pdfPage.getTextContent({
-      includeMarkedContent: true,
-    });
+    const text = await withTimeout(
+      entry.pdfPage.getTextContent({ includeMarkedContent: true }),
+      PAGE_TIMEOUT,
+    );
+    if (!text.ok) throw text.error || new PdfStalled("page text");
+    const content = text.value;
     if (activeTextLayers.get(container) !== token) return;
     const layer = new pdfjs.TextLayer({
       textContentSource: content,
@@ -1720,6 +1842,7 @@ function openHighlight(item, pageNumber) {
     d.close();
     await save();
     renderHighlightOverlays();
+    updateFilmMarkers();
     toast("Highlight removed.");
   });
 }
@@ -2013,7 +2136,9 @@ async function render() {
 
 async function paintPages(token) {
   const entry = await getPageCanvas(page);
-  if (token !== renderToken) return;
+  // A superseded render returns null instead of throwing; the newer render
+  // owns the stage, so there is nothing to do here.
+  if (!entry || token !== renderToken) return;
   const spread = isSpread();
   $("#bookSurface").classList.toggle("spread", spread);
   const size = fitSize(page, entry.aspect);
@@ -2037,7 +2162,7 @@ async function paintPages(token) {
   if (spread) {
     const leftNum = page > 1 ? page - 1 : Math.min(2, pdf.numPages);
     const left = await getPageCanvas(leftNum);
-    if (token !== renderToken) return;
+    if (!left || token !== renderToken) return;
     const lc = $("#leftPdf");
     lc.width = left.canvas.width;
     lc.height = left.canvas.height;
@@ -2063,19 +2188,30 @@ async function paintPages(token) {
   centerFilmOnPage();
   cache.forEach((v, n) => {
     if (Math.abs(n - page) > PAGE_CACHE_WINDOW) {
-      v.canvas.width = 1;
+      // `canvas.width = 1` frees the pixels but leaves the decoded page data
+      // in the worker for good; releaseEntry() also calls pdfPage.cleanup().
+      releaseEntry(v);
       cache.delete(n);
     }
   });
-  for (const n of [...composites.keys()])
-    if (Math.abs(n - page) > 1) composites.delete(n);
+  for (const [key, item] of [...composites]) {
+    const n = parseInt(String(key), 10);
+    // `"5:curl" - page` is NaN, so the fold sheets were never evicted at all.
+    if (!Number.isFinite(n) || Math.abs(n - page) > 1) {
+      releaseCanvas(item.canvas);
+      composites.delete(key);
+    }
+  }
   renderHighlightOverlays();
   paintSearchOverlay();
   if (selectionRange) paintSelection();
   scheduleSave();
   updateReadingStats();
   prefetchNeighbours();
-  if ($("#reference").hidden === false) showReference(referencePage);
+  // The reference panel is its own view of its own page. Rebuilding it inside
+  // paintPages() re-rastered and re-laid-out a panel nobody had touched on
+  // every single turn, on the same frame as the page the reader was waiting
+  // for. It refreshes when it is opened, resized or asked for a new page.
 }
 let pendingNav = null;
 async function go(n, animate = false, playSound = true) {
@@ -2105,6 +2241,28 @@ async function go(n, animate = false, playSound = true) {
   if (playSound && pdf === activePdf && page === n) pageAudio.play();
   centerFilmOnPage("smooth");
 }
+/**
+ * Start a fold with everything the sheet needs to look like this page.
+ *
+ * The canvas is positioned from the page's own box (a backward fold needs the
+ * half of the surface on the *right* of the page, a forward fold the half on
+ * the left), it is filled with this reader's paper shade, and — on WebViews
+ * without canvas filters — it still gets the theme through CSS.
+ */
+function startCurl(current, next, anchor, reverse) {
+  const pageEl = $("#rightPage");
+  const pageWidth = pageEl?.clientWidth || curl.w;
+  const pageHeight = pageEl?.clientHeight || curl.h;
+  return curl.begin(current, next, anchor, reverse, {
+    pageLeft: pageEl?.offsetLeft || 0,
+    pageWidth,
+    pageHeight,
+    paper: themePaper(),
+    sheen: themeSheen(),
+    backface: 0.2,
+    filter: canvasFilterSupport ? "none" : themeFilter(),
+  });
+}
 async function turn(dir) {
   if (!pdf || turning || page + dir < 1 || page + dir > pdf.numPages) return;
   turning = true;
@@ -2115,13 +2273,19 @@ async function turn(dir) {
     ]);
     const current = curlSheet(now),
       next = curlSheet(upcoming);
+    // Mid-flip the document can move out from under us (a page that failed to
+    // raster, a book that closed): there is no sheet to fold.
+    if (!current || !next) {
+      turning = false;
+      return;
+    }
     const reverse = rtl ? dir > 0 : dir < 0;
-    curl.begin(current, next, current.height * 0.88, reverse);
-    curl.p = {
-      x: reverse ? current.width * 0.2 : current.width * 0.8,
-      y: current.height * 0.86,
-    };
-    curl.draw();
+    // No teleport: the sheet lifts from the edge it is bound to, and the fold
+    // is thrown inward at a speed that settles in the same ~180 ms.
+    if (!startCurl(current, next, current.height * 0.88, reverse)) {
+      turning = false;
+      return;
+    }
     pageAudio.play();
     // The page is committed the moment the sheet starts to fall. The fold is a
     // picture of the old page lifting away, so what sits underneath is already
@@ -2136,7 +2300,9 @@ async function turn(dir) {
         pendingNav = null;
         if (nextNav && nextNav !== page && pdf) go(nextNav, true).catch(fail);
       });
-    curl.release(true, () => {});
+    curl.release(true, () => {}, {
+      velocity: (reverse ? 1 : -1) * current.width * 9,
+    });
   } catch (e) {
     turning = false;
     throw e;
@@ -2230,7 +2396,14 @@ async function thumbnail(n) {
       /* already gone */
     }
     releaseCanvas(c);
-    throw new PdfStalled(`thumbnail ${n}`);
+    try {
+      p.cleanup?.();
+    } catch {
+      /* already released */
+    }
+    if (isCancellation(rendered.error)) return null;
+    if (rendered.timedOut) throw new PdfStalled(`thumbnail ${n}`);
+    throw rendered.error || new PdfStalled(`thumbnail ${n}`);
   }
   const url = c.toDataURL("image/webp", 0.65);
   releaseCanvas(c);
@@ -2246,6 +2419,7 @@ async function thumbnail(n) {
 // PDF.js worker ahead of the text layer of the page the reader was on. They now
 // go through a single queue that yields to every turn, raster and extraction.
 const thumbQueue = [];
+const thumbRetries = new Map();
 let thumbRunning = false;
 function queueThumbnail(n) {
   if (thumbs.has(n) || thumbQueue.includes(n)) return;
@@ -2265,7 +2439,20 @@ async function pumpThumbnails() {
       const n = thumbQueue.shift();
       const img = $(`#filmstrip .thumb[data-page="${n}"] img`);
       if (!img) continue; // scrolled out of the built strip
-      const url = await thumbnail(n).catch(() => null);
+      let url = null;
+      try {
+        url = await thumbnail(n);
+      } catch (error) {
+        // A stalled worker is worth healing; anything else gets one more go
+        // later instead of staying a blank square for the rest of the session.
+        if (error instanceof PdfStalled) {
+          fail(error);
+          return;
+        }
+        thumbRetries.set(n, (thumbRetries.get(n) || 0) + 1);
+        if ((thumbRetries.get(n) || 0) <= 2)
+          setTimeout(() => queueThumbnail(n), 900);
+      }
       if (url && img.isConnected) img.src = url;
       await after(20);
     }
@@ -2381,6 +2568,8 @@ function confirmDialog(title, body, fn) {
   };
 }
 function editClip(clip, context = {}) {
+  // Clips belong to a book: on the shelf there is no state to write them to.
+  if (!state) return;
   const editing = !!clip;
   const commentMode = !editing && context.isComment;
   const c = clip || {
@@ -2660,8 +2849,17 @@ async function showHome() {
   closeDrawer();
   closeSearch();
   clearSelection();
+  // Menus that hang off reader controls: on the shelf they point at nothing
+  // and steal the first tap of whatever the reader does next.
+  $("#popover").hidden = true;
+  $("#resumePopover").hidden = true;
+  $("#resumeDialog").hidden = true;
   await renderHome();
   wakeHUD();
+  // The failed open that sent us here bumped openToken by way of this very
+  // call, so openBook's `finally` no longer owns the veil. Without this the
+  // fixed, full-screen veil stayed over the shelf for ever.
+  if (token === openToken) hideVeil();
 }
 
 async function openLastBook() {
@@ -2766,7 +2964,12 @@ async function pageText(n) {
   if (!textCache.has(n)) {
     const chapter = await withTimeout(pdf.getPage(n), PAGE_TIMEOUT);
     if (!chapter.ok) throw new PdfStalled(`text ${n}`);
-    const content = await chapter.value.getTextContent();
+    const text = await withTimeout(
+      chapter.value.getTextContent(),
+      PAGE_TIMEOUT,
+    );
+    if (!text.ok) throw text.error || new PdfStalled(`text ${n}`);
+    const content = text.value;
     // The canonical string is all the reader ever asks for again; the PDF.js
     // item array (one object per glyph run) was kept for every page and cost
     // more than the text it described.
@@ -2778,7 +2981,7 @@ async function ensureCurrentTextLayer() {
   const layer = $("#textLayer");
   if (Number(layer.dataset.page) !== page || !layer.childNodes.length) {
     const entry = await getPageCanvas(page);
-    await renderTextLayer(page, entry, layer);
+    if (entry) await renderTextLayer(page, entry, layer);
   }
   return layer;
 }
@@ -3014,7 +3217,16 @@ function showThemes() {
 function artworkPool(surface) {
   return [...builtinFor(surface), ...(artwork.images || [])];
 }
-function applyArtwork() {
+/**
+ * Paint the reading room.
+ *
+ * `pin` keeps the picture the reader just chose. Rotating on every repaint
+ * meant picking a tile (or nudging the dim slider) with rotation enabled threw
+ * the choice away in the same frame: the app kept the *previous* image as the
+ * "don't repeat this one" hint and rolled a new one, so a tap on a tile looked
+ * like a tap on nothing.
+ */
+function applyArtwork({ pin = false } = {}) {
   const root = document.documentElement;
   for (const surface of ["home", "reader"]) {
     const image = pickArtwork(
@@ -3022,6 +3234,7 @@ function applyArtwork() {
       surface,
       artworkShown[surface],
       artworkPool(surface),
+      { pin },
     );
     artworkShown[surface] = image?.id || null;
     root.style.setProperty(
@@ -3045,9 +3258,11 @@ function rotateArtwork() {
   applyArtwork();
 }
 
-async function saveArtwork() {
+async function saveArtwork({ pin = true } = {}) {
   await store.put("settings", artwork, "backgroundLibrary");
-  applyArtwork();
+  // A reader-driven change shows what the reader asked for; only launching the
+  // app (or coming back to it) draws a different picture from the rotation.
+  applyArtwork({ pin });
 }
 
 function artworkTile(image, surface) {
@@ -3456,17 +3671,41 @@ async function studySummary() {
   toast("Collecting your study pages…");
   const out = await PDFDocument.create();
   for (const n of pages) {
-    const c = await composite(n),
-      p = out.addPage([c.width * 0.5, c.height * 0.5 + 65]);
-    const image = await out.embedPng(
-      await fetch(c.toDataURL()).then((r) => r.arrayBuffer()),
+    // One page at a time: a half-size JPEG of the sheet, made in a scratch
+    // canvas that is released straight away. Encoding a full-resolution PNG
+    // data URL per study page cost several megabytes of base64 per page and
+    // left every one of those pixels to the collector.
+    const c = await composite(n);
+    if (!c) continue;
+    const scratch = document.createElement("canvas");
+    scratch.width = Math.max(1, Math.round(c.width * 0.5));
+    scratch.height = Math.max(1, Math.round(c.height * 0.5));
+    const sctx = scratch.getContext("2d", { alpha: false });
+    sctx.fillStyle = "#ffffff";
+    sctx.fillRect(0, 0, scratch.width, scratch.height);
+    sctx.imageSmoothingQuality = "high";
+    sctx.drawImage(c, 0, 0, scratch.width, scratch.height);
+    const jpeg = await new Promise((resolve) =>
+      scratch.toBlob(resolve, "image/jpeg", 0.88),
     );
+    releaseCanvas(scratch);
+    if (!jpeg) continue;
+    const p = out.addPage([scratch.width, scratch.height + 65]);
+    const image = await out.embedJpg(await jpeg.arrayBuffer());
     p.drawImage(image, {
       x: 0,
       y: 65,
-      width: c.width * 0.5,
-      height: c.height * 0.5,
+      width: scratch.width,
+      height: scratch.height,
     });
+    // A study page the reader is not looking at has no reason to stay in the
+    // composite cache: hand its pixels back as soon as it is embedded.
+    const cached = composites.get(n);
+    if (cached && Math.abs(n - page) > 1) {
+      releaseCanvas(cached.canvas);
+      composites.delete(n);
+    }
+
     const notes = state.paperclips
       .filter((c) => c.page === n)
       .map((c) => c.note)
@@ -3532,7 +3771,7 @@ function clampReference(box) {
   };
 }
 
-function applyReferenceBox(box) {
+function applyReferenceBox(box, { persist = true } = {}) {
   const panel = $("#reference"),
     safe = clampReference(box);
   panel.style.left = `${safe.left}px`;
@@ -3541,10 +3780,14 @@ function applyReferenceBox(box) {
   panel.style.height = `${safe.height}px`;
   panel.style.right = "auto";
   panel.style.bottom = "auto";
-  try {
-    localStorage.setItem("flipvault.referenceBox", JSON.stringify(safe));
-  } catch {
-    /* storage may be unavailable; geometry is cosmetic */
+  // localStorage is synchronous and serialises the whole value: writing it on
+  // every pointermove frame made a panel drag stutter.
+  if (persist) {
+    try {
+      localStorage.setItem("flipvault.referenceBox", JSON.stringify(safe));
+    } catch {
+      /* storage may be unavailable; geometry is cosmetic */
+    }
   }
   return safe;
 }
@@ -3553,6 +3796,7 @@ async function showReference(n) {
   if (!pdf) return;
   referencePage = Math.max(1, Math.min(pdf.numPages, n));
   const entry = await getPageCanvas(referencePage, 1);
+  if (!entry) return;
   const panel = $("#reference");
   panel.hidden = false;
   panel.innerHTML = `<div class="reference-head" id="referenceHead" title="Drag to move"><span class="reference-grip">${icon("panels-left-bottom")}</span><strong>Keep in view</strong><div class="reference-nav"><button id="refPrev" class="icon-btn" aria-label="Previous reference page">${icon("chevron-left")}</button><input id="refInput" aria-label="Reference page" type="number" min="1" max="${pdf.numPages}" value="${referencePage}"><button id="refNext" class="icon-btn" aria-label="Next reference page">${icon("chevron-right")}</button></div><button id="minimizeReference" class="icon-btn" aria-label="Minimize reference">${icon("minus")}</button><button id="closeReference" class="icon-btn reference-close" aria-label="Close reference view">${icon("x")}</button></div><div class="reference-body"><canvas id="referenceCanvas"></canvas></div><div id="referenceResize" class="reference-resize" role="separator" aria-label="Resize reference view"></div>`;
@@ -3561,6 +3805,9 @@ async function showReference(n) {
   c.width = entry.canvas.width;
   c.height = entry.canvas.height;
   c.getContext("2d").drawImage(entry.canvas, 0, 0);
+  // A reference page is usually far from the page being read, so the cache
+  // never kept it: hand its bitmap and its decoded page straight back.
+  if (!cache.has(referencePage)) releaseEntry(entry);
   $("#refPrev").onclick = () => showReference(referencePage - 1);
   $("#refNext").onclick = () => showReference(referencePage + 1);
   $("#refInput").onchange = (e) => showReference(+e.target.value);
@@ -3587,19 +3834,25 @@ async function showReference(n) {
       top: box.top,
     };
     head.setPointerCapture(event.pointerId);
+    let last = null;
     const move = (e) => {
-      applyReferenceBox({
-        ...referenceBox(),
-        left: start.left + (e.clientX - start.x),
-        top: start.top + (e.clientY - start.y),
-        width: panel.offsetWidth,
-        height: panel.offsetHeight,
-      });
+      last = applyReferenceBox(
+        {
+          ...referenceBox(),
+          left: start.left + (e.clientX - start.x),
+          top: start.top + (e.clientY - start.y),
+          width: panel.offsetWidth,
+          height: panel.offsetHeight,
+        },
+        { persist: false },
+      );
     };
     const up = () => {
       head.removeEventListener("pointermove", move);
       head.removeEventListener("pointerup", up);
       head.removeEventListener("pointercancel", up);
+      // One write per gesture, after the last frame.
+      if (last) applyReferenceBox(last);
     };
     head.addEventListener("pointermove", move);
     head.addEventListener("pointerup", up);
@@ -3625,18 +3878,24 @@ async function showReference(n) {
       height: box.height,
     };
     grip.setPointerCapture(event.pointerId);
+    let last = null;
     const move = (e) => {
-      applyReferenceBox({
-        left: panel.offsetLeft,
-        top: panel.offsetTop,
-        width: start.width + (e.clientX - start.x),
-        height: start.height + (e.clientY - start.y),
-      });
+      last = applyReferenceBox(
+        {
+          left: panel.offsetLeft,
+          top: panel.offsetTop,
+          width: start.width + (e.clientX - start.x),
+          height: start.height + (e.clientY - start.y),
+        },
+        { persist: false },
+      );
     };
     const up = () => {
       grip.removeEventListener("pointermove", move);
       grip.removeEventListener("pointerup", up);
       grip.removeEventListener("pointercancel", up);
+      // One write per gesture, after the last frame.
+      if (last) applyReferenceBox(last);
     };
     grip.addEventListener("pointermove", move);
     grip.addEventListener("pointerup", up);
@@ -3943,6 +4202,11 @@ function curlPoint(e) {
 function pointerSnapshot(e) {
   return { clientX: e.clientX, clientY: e.clientY, pointerId: e.pointerId };
 }
+/** The flick's speed in px/ms, or 0 when the finger had already stopped. */
+function flickVelocity(g) {
+  if (!g || !g.lastMoveAt) return 0;
+  return performance.now() - g.lastMoveAt > 90 ? 0 : g.velocity || 0;
+}
 async function prepareCurl(g) {
   if (g.preparing || g.curl) return;
   if (page + g.dir < 1 || page + g.dir > pdf.numPages) {
@@ -3969,7 +4233,14 @@ async function prepareCurl(g) {
         : y > 0.78
           ? current.height
           : y * current.height;
-    curl.begin(current, next, anchor, g.reverse);
+    if (!current || !next) {
+      g.blocked = true;
+      return;
+    }
+    if (!startCurl(current, next, anchor, g.reverse)) {
+      g.blocked = true;
+      return;
+    }
     g.curl = true;
     if (
       g.latest &&
@@ -4018,6 +4289,9 @@ surface.addEventListener(
     }
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     surface.setPointerCapture(e.pointerId);
+    // A fast second swipe used to collide with the previous sheet's release
+    // loop: both wrote curl.p, and the fold jumped between two trajectories.
+    if (curl.running) curl.cancel();
     if (pointers.size === 2) {
       clearHold();
       clearTimeout(holdTimer);
@@ -4114,9 +4388,15 @@ surface.addEventListener("pointermove", (e) => {
   const g = gesture,
     now = performance.now();
   g.latest = pointerSnapshot(e);
-  g.velocity = (e.clientX - g.lastX) / (now - g.lastTime || 1);
+  // A flick is the speed the finger had when it left, not the speed of the
+  // last frame: one 4 px jitter frame used to read as a 4000 px/s throw. The
+  // smoothed value is kept with the time it was taken so pointerEnd() can
+  // decide whether it is still warm — the release may happen a composite away.
+  const instant = (e.clientX - g.lastX) / (now - g.lastTime || 1);
+  g.velocity = g.velocity ? g.velocity * 0.65 + instant * 0.35 : instant;
   g.lastX = e.clientX;
   g.lastTime = now;
+  g.lastMoveAt = now;
   if (
     (g.pending || g.blocked) &&
     horizontalIntent(e.clientX - g.startX, e.clientY - g.startY)
@@ -4156,14 +4436,16 @@ async function pointerEnd(e, cancel = false) {
   if (g.preparing) {
     g.releaseEvent = pointerSnapshot(e);
     g.canceled = cancel;
+    // Taken here, at the real pointerup, not after the composite that the
+    // deferred release is waiting for.
+    g.releaseVelocity = flickVelocity(g);
     return;
   }
   gesture = null;
   if (g.curl) {
-    const distance = Math.hypot(e.clientX - g.startX, e.clientY - g.startY),
-      vx =
-        (performance.now() - g.lastTime > 90 ? 0 : g.velocity) *
-        (g.reverse ? -1 : 1),
+    const flick = g.releaseVelocity ?? flickVelocity(g),
+      distance = Math.hypot(e.clientX - g.startX, e.clientY - g.startY),
+      vx = flick * (g.reverse ? -1 : 1),
       progress = turnProgress(curl.w, curl.p.x, g.reverse);
     const complete = completeTurn({
       canceled: cancel,
@@ -4182,7 +4464,9 @@ async function pointerEnd(e, cancel = false) {
     if (complete) page += g.dir;
     turning = false;
     if (complete) render().catch(fail);
-    curl.release(complete, () => {});
+    // A finger moving right pulls the sheet right: the same sign for both
+    // fold directions, because a backward fold *is* the sheet going right.
+    curl.release(complete, () => {}, { velocity: flick * 1000 });
     return;
   }
   if (cancel) {
@@ -4362,10 +4646,26 @@ async function importLinkedPDF(pick, { open = false, stay = false } = {}) {
   showVeil(`Reading ${pick.name} on this device…`);
   let doc = null;
   let task = null;
+  let worker = null;
   try {
     const parts = await reader.fingerprintParts(fingerprintWindows(info.size));
     const hash = await fingerprintFromWindows(info.size, parts);
     let existing = await store.get("pdfFiles", hash);
+    if (existing && !open) {
+      // The catalog entry is already complete: page count, cover and notes are
+      // all here, so the only thing left is the (possibly refreshed) reference.
+      // It used to parse the whole document anyway, for a cover nobody needed.
+      if (sources.keepsCopy(existing.source)) {
+        existing.source = reference;
+        delete existing.data;
+        await sources.rememberSource(hash, reference, pick);
+        await store.put("pdfFiles", existing);
+      }
+      reader.abort();
+      if (!stay) await renderHome();
+      toast("This book is already on your shelf.");
+      return true;
+    }
     const { transport, failed, bind } = rangeTransportFor(reader);
     lastOpenInfo = {
       mode: "range",
@@ -4373,13 +4673,14 @@ async function importLinkedPDF(pick, { open = false, stay = false } = {}) {
       disableStream: true,
       size: info.size,
     };
+    worker = readerWorker();
     task = pdfjs.getDocument({
       ...pdfOptions,
       range: transport,
       length: info.size,
       disableAutoFetch: true,
       disableStream: true,
-      worker: readerWorker(),
+      worker,
     });
     bind(task);
     const opened = await withTimeout(
@@ -4389,7 +4690,13 @@ async function importLinkedPDF(pick, { open = false, stay = false } = {}) {
     if (!opened.ok) {
       reader.abort();
       task.destroy().catch(() => {});
-      throw new PdfStalled("reading the book");
+      retireWorker(worker);
+      // A password or a broken file is a real answer from a worker that is
+      // working: handing it back to the caller as "cannot link" made the app
+      // read the whole file again and fail a second, slower way.
+      if (!(opened.error instanceof RangeUnavailable))
+        throw opened.error || new PdfStalled("reading the book");
+      return false;
     }
     doc = opened.value;
     if (!existing) {
@@ -4414,7 +4721,7 @@ async function importLinkedPDF(pick, { open = false, stay = false } = {}) {
     }
     if (open) {
       // Hand the parsed document over: no second read, no second parse.
-      pendingDoc = { pdfHash: hash, doc, task, transport, reader };
+      pendingDoc = { pdfHash: hash, doc, task, transport, reader, worker };
       doc = null;
       task = null;
       await openBook(existing);
@@ -4433,8 +4740,15 @@ async function importLinkedPDF(pick, { open = false, stay = false } = {}) {
     if (task) await task.destroy().catch(() => {});
     task = null;
     doc = null;
-    // A provider that cannot seek, or one that stopped answering, is not a
-    // broken book: the caller reads it the old way instead.
+    retireWorker(worker);
+    // Only a provider that cannot answer a range is worth re-reading in one
+    // piece. Everything else is a real failure and is reported as one.
+    if (!(error instanceof RangeUnavailable)) {
+      console.warn("Linked import failed", error);
+      throw error;
+    }
+    // A provider that cannot seek is not a broken book: the caller reads it
+    // the old way instead.
     console.warn("Range read unavailable, falling back", error);
     return false;
   } finally {
@@ -4492,13 +4806,15 @@ on("filmToggle", () => {
 $("#pageInput").onchange = run((e) => go(+e.target.value));
 $("#drawerBackdrop").onclick = closeDrawer;
 $("#pdfFile").onchange = run(async (e) => {
-  for (const f of e.target.files) {
-    if (!supportsBook(f.name)) {
-      toast(`Unsupported file: ${f.name}`);
-      continue;
-    }
-    await importPDF(f);
-  }
+  const files = [...e.target.files].filter((f) => {
+    if (supportsBook(f.name)) return true;
+    toast(`Unsupported file: ${f.name}`);
+    return false;
+  });
+  // The first book opens; the rest join the shelf without taking the reader
+  // away from it.
+  for (const [i, f] of files.entries())
+    await importPDF(f, { open: i === 0, stay: i > 0 });
   e.target.value = "";
 });
 $("#vaultFile").onchange = run(async (e) => {
@@ -4635,13 +4951,44 @@ window.addEventListener(
   "drop",
   run(async (e) => {
     e.preventDefault();
-    for (const f of e.dataTransfer.files)
-      if (supportsBook(f.name)) await importPDF(f);
+    const files = [...e.dataTransfer.files].filter((f) => supportsBook(f.name));
+    for (const [i, f] of files.entries())
+      await importPDF(f, { open: i === 0, stay: i > 0 });
   }),
 );
+/**
+ * Fingerprint a picked file without reading all of it.
+ *
+ * A linked PDF only needs three windows — the same three the importer uses — so
+ * confirming "yes, this is the book you meant" on a re-link costs 200 KB
+ * instead of 100 MB. Anything we cannot read in ranges is read whole.
+ */
+async function fingerprintPick(pick) {
+  const info = await sources.rangeInfo(pick).catch(() => null);
+  if (info?.size) {
+    const reader = await sources.rangeReader(pick).catch(() => null);
+    if (reader) {
+      try {
+        const parts = await reader.fingerprintParts(
+          fingerprintWindows(info.size),
+        );
+        return await fingerprintFromWindows(info.size, parts);
+      } catch {
+        /* fall through to the whole-file path */
+      }
+    }
+  }
+  const file = await sources.fileFor(pick);
+  return store.fingerprint(await file.arrayBuffer());
+}
 async function openWithUrl(url) {
   if (!url || !/^(content|file):/i.test(url)) return;
-  const guessedName = decodeURIComponent(url.split("/").pop() || "");
+  let guessedName = url.split("/").pop() || "";
+  try {
+    guessedName = decodeURIComponent(guessedName);
+  } catch {
+    /* a stray % in a provider's path is not a reason to refuse the file */
+  }
   const response = await fetch(Capacitor.convertFileSrc(url));
   if (!response.ok) throw new Error("That document could not be opened.");
   const blob = await response.blob();
@@ -4705,6 +5052,11 @@ async function listenForSharedDocuments() {
 
 async function init() {
   await store.openDB();
+  // Registered before anything can be opened: a back press or a file shared
+  // from another app during the first launch used to arrive before these
+  // listeners existed, and did nothing at all.
+  await installBackHandler();
+  await listenForSharedDocuments().catch(() => {});
   muted = !!(await store.get("settings", "pageSoundMuted"));
   pageAudio.setMuted(muted);
   pageAudio.setBackgrounded(document.hidden);
@@ -4769,8 +5121,6 @@ async function init() {
         .register(import.meta.env.BASE_URL + "sw.js")
         .catch(() => {});
   }
-  await installBackHandler();
-  await listenForSharedDocuments().catch(() => {});
 }
 init().catch(fail);
 

@@ -1,4 +1,38 @@
-import { foldGeometry, clampPoint, pathPolygon } from "./geometry";
+import { foldGeometry, clampPoint, pathPolygon } from "./geometry.js";
+
+/**
+ * How fast a released sheet comes to rest, in radians/s of a critically damped
+ * spring. 22 settles in about 190 ms: fast enough to feel like paper, slow
+ * enough to read as a fold rather than a cut.
+ */
+export const SETTLE_OMEGA = 22;
+
+/** The longest a released sheet may animate before it is cut. */
+export const SETTLE_MAX_MS = 300;
+
+/**
+ * The exact solution of a critically damped spring, in pixels from rest.
+ *
+ * The old release integrated `k = 2600` with explicit Euler at the frame's own
+ * `dt`. At 60 fps `damping * dt = 1.70 > 1`, so the velocity flipped sign every
+ * frame and the discrete system had an eigenvalue of -1.074: the sheet
+ * oscillated with *growing* amplitude until the 300 ms axe fell. This has no
+ * `dt` in it at all, so it is stable at any frame rate, never overshoots when
+ * released from rest, and keeps the flick's own velocity exactly.
+ */
+export function settleOffset(x0, v0, t, omega = SETTLE_OMEGA) {
+  if (t <= 0) return x0;
+  const decay = Math.exp(-omega * t);
+  return (x0 + (v0 + omega * x0) * t) * decay;
+}
+
+/** Keep a flick's velocity sane: a pointer cannot throw the sheet off-screen. */
+export function clampVelocity(v, w, max = 12) {
+  const limit = Math.abs(w) * max;
+  if (!Number.isFinite(v)) return 0;
+  return Math.max(-limit, Math.min(limit, v));
+}
+
 export class PageCurl {
   constructor(canvas) {
     this.canvas = canvas;
@@ -6,45 +40,109 @@ export class PageCurl {
     this.running = false;
     this.frame = 0;
     this.drawFrame = 0;
+    this.reverse = false;
+    this.paper = "#fdfbf7";
+    this.sheen = 0.65;
+    this.backface = 0.2;
   }
-  begin(current, next, anchorY, reverse = false) {
+
+  /**
+   * Start a fold.
+   *
+   * `options.pageLeft` is the right page's offset inside the book surface, and
+   * `options.pageWidth`/`pageHeight` are that page's CSS size. The canvas is
+   * placed from them rather than from a stylesheet rule, because the two fold
+   * directions need the two halves of the surface on opposite sides:
+   *
+   * - forward: the sheet peels to the *left*, so the canvas covers
+   *   `[pageLeft - pageW, pageLeft + pageW]`;
+   * - backward: the sheet folds to the *right*, so it covers
+   *   `[pageLeft, pageLeft + 2 * pageW]`.
+   *
+   * The old stylesheet pinned it to `right: 0` for both, which drew every
+   * backward curl past the canvas edge and cut it off mid-fold.
+   */
+  begin(current, next, anchorY, reverse = false, options = {}) {
+    if (!current) return false;
     cancelAnimationFrame(this.frame);
     cancelAnimationFrame(this.drawFrame);
+    this.frame = 0;
     this.drawFrame = 0;
     this.current = current;
-    this.next = next;
+    this.next = next || current;
     this.w = current.width;
     this.h = current.height;
     this.canvas.width = this.w * 2;
     this.canvas.height = this.h;
     this.canvas.style.display = "block";
     this.reverse = !!reverse;
+    if (options.paper) this.paper = options.paper;
+    if (options.sheen != null) this.sheen = options.sheen;
+    if (options.backface != null) this.backface = options.backface;
+    const pageWidth = options.pageWidth || this.w;
+    const pageHeight = options.pageHeight || this.h;
+    const pageLeft = options.pageLeft || 0;
+    // Locked while the fold runs: a page-size change (rotation, spread toggle)
+    // must not stretch the sheet that is already in the air.
+    this.canvas.style.width = `${pageWidth * 2}px`;
+    this.canvas.style.height = `${pageHeight}px`;
+    this.canvas.style.left = `${pageLeft - (this.reverse ? 0 : pageWidth)}px`;
+    this.canvas.style.right = "auto";
+    if (options.filter !== undefined) this.canvas.style.filter = options.filter;
     // The sheet is anchored at the outer edge it lifts from: the right edge
     // for a forward fold, the left edge for a backward fold.
     this.c = { x: this.reverse ? 0 : this.w, y: anchorY };
     this.p = { x: this.reverse ? 0.5 : this.w - 0.5, y: anchorY };
     this.running = true;
     this.draw();
+    return true;
   }
+
   move(p) {
-    this.p = clampPoint(p, this.w, this.h, this.c.y, this.reverse);
+    if (!this.running) return;
+    const next = clampPoint(p, this.w, this.h, this.c.y, this.reverse);
+    // The crease is only allowed on the half of the sheet it is peeling: a
+    // drag that crosses the spine (or comes back on itself) used to swing the
+    // fold through 90° and read as a "calendar fold" for a few frames.
+    next.x = this.reverse
+      ? Math.max(0.5, next.x)
+      : Math.min(this.w - 0.5, next.x);
+    next.y = Math.max(0, Math.min(this.h, next.y));
+    this.p = next;
     if (!this.drawFrame)
       this.drawFrame = requestAnimationFrame(() => {
         this.drawFrame = 0;
         if (this.running) this.draw();
       });
   }
+
   cancel() {
     cancelAnimationFrame(this.frame);
     cancelAnimationFrame(this.drawFrame);
+    this.frame = 0;
     this.drawFrame = 0;
     this.running = false;
     this.canvas.style.display = "none";
+    this.canvas.style.width = "";
+    this.canvas.style.height = "";
+    this.canvas.style.filter = "";
     this.current = null;
     this.next = null;
     this.canvas.width = 1;
     this.canvas.height = 1;
   }
+
+  /** Contain-fit, so a landscape next page is letterboxed instead of squashed. */
+  page(source) {
+    const ctx = this.ctx,
+      w = this.w,
+      h = this.h;
+    const scale = Math.min(w / source.width, h / source.height);
+    const dw = source.width * scale,
+      dh = source.height * scale;
+    ctx.drawImage(source, (w - dw) / 2, (h - dh) / 2, dw, dh);
+  }
+
   draw() {
     const ctx = this.ctx,
       w = this.w,
@@ -52,10 +150,9 @@ export class PageCurl {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, w * 2, h);
     ctx.save();
-    // Both fold directions are drawn over the book surface; only the fold
-    // geometry differs, so the revealed page is never mirrored.
-    ctx.translate(w, 0);
-    const drawPage = (source) => ctx.drawImage(source, 0, 0, w, h);
+    // The page sits in the half of the canvas that its own side occupies.
+    ctx.translate(this.reverse ? 0 : w, 0);
+    const drawPage = (source) => this.page(source);
     const f = foldGeometry(w, h, this.c, this.p);
     ctx.save();
     pathPolygon(ctx, f.unpeeled);
@@ -83,20 +180,22 @@ export class PageCurl {
     ctx.shadowColor = "rgba(0,0,0,.33)";
     ctx.shadowBlur = w * 0.025;
     ctx.shadowOffsetX = (this.reverse ? w : -w) * 0.012;
-    ctx.fillStyle = "#fdfbf7";
+    ctx.fillStyle = this.paper;
     ctx.fill();
     ctx.restore();
     ctx.save();
     pathPolygon(ctx, f.reflected);
     ctx.clip();
-    ctx.fillStyle = "#fdfbf7";
+    ctx.fillStyle = this.paper;
     ctx.fillRect(-w, -h, w * 3, h * 3);
     ctx.save();
     ctx.transform(...f.matrix);
-    // The back of the lifted sheet is opaque paper: no ghost of the page
-    // underneath may bleed through while the fold is in motion.
-    ctx.globalAlpha = 1;
+    // The back of the lifted sheet carries a faint show-through of the print,
+    // not a second copy of the page: drawn opaque it read as garbled mirrored
+    // text sitting on top of the page that is being turned.
+    ctx.globalAlpha = this.backface;
     drawPage(this.current);
+    ctx.globalAlpha = 1;
     ctx.restore();
     const width = Math.max(1, f.len * 0.5);
     grad = ctx.createLinearGradient(
@@ -107,7 +206,10 @@ export class PageCurl {
     );
     [
       [0, "rgba(0,0,0,.28)"],
-      [0.12, "rgba(255,255,255,.65)"],
+      // The fold's sheen is the paper catching the light. On a dark theme the
+      // same value is a searchlight across the page, so it comes from the
+      // reader's paper shade.
+      [0.12, `rgba(255,255,255,${this.sheen})`],
       [0.55, "rgba(255,255,255,0)"],
       [1, "rgba(0,0,0,.12)"],
     ].forEach(([p, c]) => grad.addColorStop(p, c));
@@ -116,7 +218,16 @@ export class PageCurl {
     ctx.restore();
     ctx.restore();
   }
-  release(complete, onfinish) {
+
+  /**
+   * Let the sheet fall.
+   *
+   * `velocity` is in px/s along the page's x axis, taken from the flick that
+   * released it. It is clamped so a single fast swipe cannot throw the paper
+   * across the room, and it enters the closed-form solution directly: the
+   * sheet leaves the finger at exactly the speed the finger had.
+   */
+  release(complete, onfinish, { velocity = 0, velocityY = 0 } = {}) {
     cancelAnimationFrame(this.drawFrame);
     if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
       this.cancel();
@@ -124,6 +235,7 @@ export class PageCurl {
       return;
     }
     this.drawFrame = 0;
+    cancelAnimationFrame(this.frame);
     const dest = {
       x: complete
         ? this.reverse
@@ -134,39 +246,29 @@ export class PageCurl {
           : this.w,
       y: this.c.y,
     };
-    let vx = 0,
-      vy = 0,
-      started = performance.now(),
-      last = started;
-    // A sheet of paper comes to rest in about a fifth of a second. The old
-    // stiffness (k = 150) spent a full second settling, which read as a laggy
-    // reader no matter how fast the page behind it had been rastered; k = 1100
-    // was still ~490 ms of animation on a phone. This settles in ~180 ms, and
-    // the page itself has already changed underneath it either way.
-    const stiffness = 2600,
-      damping = 2 * Math.sqrt(stiffness),
-      maxMs = 300;
+    const x0 = this.p.x - dest.x,
+      y0 = this.p.y - dest.y;
+    const vx0 = clampVelocity(velocity, this.w),
+      vy0 = clampVelocity(velocityY, this.h);
+    const started = performance.now();
     const step = (now) => {
-      const dt = Math.min(0.032, (now - last) / 1000);
-      last = now;
-      vx += (stiffness * (dest.x - this.p.x) - damping * vx) * dt;
-      vy += (stiffness * (dest.y - this.p.y) - damping * vy) * dt;
-      this.p.x += vx * dt;
-      this.p.y += vy * dt;
-      if (now - started > maxMs) {
+      const t = (now - started) / 1000;
+      if (t * 1000 > SETTLE_MAX_MS) {
         // Never let a stalled frame leave the reader mid-fold.
         this.cancel();
         onfinish(complete);
         return;
       }
+      this.p.x = dest.x + settleOffset(x0, vx0, t);
+      this.p.y = dest.y + settleOffset(y0, vy0, t);
       this.draw();
-      if (
-        Math.hypot(dest.x - this.p.x, dest.y - this.p.y) < 0.8 &&
-        Math.abs(vx) < 4
-      ) {
+      const left = Math.hypot(dest.x - this.p.x, dest.y - this.p.y);
+      if (left < 0.6) {
         this.cancel();
         onfinish(complete);
-      } else this.frame = requestAnimationFrame(step);
+        return;
+      }
+      this.frame = requestAnimationFrame(step);
     };
     this.frame = requestAnimationFrame(step);
   }

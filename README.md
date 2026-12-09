@@ -36,6 +36,38 @@ Releases are published from the `main` branch. Each one is signed with a permane
 
 Older preview builds were signed with temporary debug keys. Android cannot update those in place: uninstall one of them once, install the release above, then restore your vault and re-import your PDFs. Do that only after exporting a backup. Details are in [docs/android-signing.md](docs/android-signing.md).
 
+## 1.8.3 · paper-physics release
+
+The page fold is the app's signature, and it was wrong in ways a phone shows
+plainly. Everything below was checked in the code and then measured:
+
+- **The spring exploded.** `k = 2600` was integrated with explicit Euler at the
+  frame's own `dt`; at 60 fps `damping · dt = 1.70`, so the velocity flipped sign
+  every frame and the sheet grew instead of settling (eigenvalue −1.074) until
+  the 300 ms cap cut it off. Replaced with the closed-form critically damped
+  solution — stable at any frame rate, no overshoot from rest, and the flick's
+  own velocity goes straight into it.
+- **Backward folds were cut in half.** `#curlCanvas` was pinned to `right: 0`
+  for both directions, so a right-to-left fold was drawn past the canvas edge.
+  The canvas is now placed from the page's own box, per direction.
+- **Night themes flashed white.** Cream, mocha and slate had no fold filter at
+  all, and dark used a different one from the page. The fold is now filtered
+  while it is composited, so the sheet and the page it lifts agree, in every
+  theme — and the fold's shadows stay shadows.
+- **The crease could turn horizontal**, a second swipe could collide with the
+  first sheet, and a flick was measured after an `await` (so it read as 0).
+  Damped, cancelled, and captured at pointerup.
+- **A failed open could leave the veil up for ever** (the 1.8.2 shelf race
+  turned into a stuck overlay), each book now has its own worker, and a
+  cancelled render no longer triggers a false "worker stalled" heal.
+- **Memory**: eviction actually cleans pages, fold composites are evicted by
+  page (they never were — `"5:curl" - page` is `NaN`), text extraction and
+  thumbnails have deadlines, and study summaries embed JPEGs instead of
+  full-resolution PNG data URLs.
+- **Reader chrome**: the reference panel no longer re-renders on every turn or
+  writes `localStorage` on every pointermove, backgrounds only rotate on launch,
+  and phone safe-area insets survive the media queries.
+
 ## 1.8.2 · cold-return release
 
 Everything below was recorded on a 4 GB Android phone after the app had been in the background for hours:

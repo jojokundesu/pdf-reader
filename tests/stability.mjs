@@ -456,9 +456,9 @@ let linkedHash = "";
         return Promise.resolve({
           files: [
             {
-              uri: "content://docs/honeycomb.pdf",
-              name: "honeycomb.pdf",
-              size: 4096,
+              uri: "content://docs/linked.pdf",
+              name: "linked.pdf",
+              size: bytes.length,
               persisted: true,
             },
           ],
@@ -467,7 +467,7 @@ let linkedHash = "";
         return Promise.resolve({
           exists: true,
           size: bytes.length,
-          name: "honeycomb.pdf",
+          name: "linked.pdf",
         });
       if (method === "persist") return Promise.resolve({ persisted: true });
       if (method === "readRange") {
@@ -493,7 +493,7 @@ let linkedHash = "";
       }
       return original(input, init);
     };
-  }, first.toString("base64"));
+  }, linked.toString("base64"));
   await ranged.evaluate(() => document.querySelector("#homeImport").click());
   await ranged.waitForFunction(
     () => !document.body.classList.contains("at-home"),
@@ -519,14 +519,24 @@ let linkedHash = "";
     await check(
       "a linked PDF is read in bounded windows, never fetched whole",
       () => {
-        assert.equal(reading.title, "honeycomb");
+        assert.equal(reading.title, "linked");
         assert.equal(reading.mode, "range", `opened as ${reading.mode}`);
         assert.equal(reading.autoFetch, true);
         assert.equal(reading.stream, true);
-        assert.ok(reading.reads > 2, `only ${reading.reads} range reads`);
+        // A 400-page book is far larger than one 64 KB window, so this only
+        // passes if the reader really is windowing the file.
         assert.ok(
-          reading.largest <= 65536,
-          `one read was ${reading.largest} B, larger than a range chunk`,
+          reading.size > 65536,
+          `the fixture is only ${reading.size} B: nothing to window`,
+        );
+        assert.ok(
+          reading.reads >= 3,
+          `only ${reading.reads} range reads for ${reading.size} B`,
+        );
+        assert.equal(
+          reading.largest,
+          65536,
+          `the largest read was ${reading.largest} B, not one full chunk`,
         );
         assert.equal(reading.fetches, 0, "the whole file was fetched anyway");
       },
@@ -620,6 +630,136 @@ let linkedHash = "";
     })
   )
     pass("“Not started” renders as 0%, not 8% of page one");
+}
+
+// ─── 9. a failed open never leaves the veil nailed over the shelf ──────────
+{
+  // Every read of the "Unread" book now fails the way a deleted file does:
+  // the plugin says SOURCE_MISSING. Opening it must end on the shelf with the
+  // veil down and an explanation, not behind a full-screen "Preparing…".
+  await ranged.evaluate(() => {
+    const C = window.Capacitor;
+    C.nativePromise = (plugin, method, options) => {
+      if (method === "readRange")
+        return Promise.reject(
+          Object.assign(new Error("That file is no longer on this device"), {
+            code: "SOURCE_MISSING",
+          }),
+        );
+      if (method === "stat")
+        return Promise.resolve({ exists: true, size: 4096 });
+      if (method === "persist") return Promise.resolve({ persisted: true });
+      return Promise.resolve({});
+    };
+    window.__flipvault.showHome();
+  });
+  await ranged.waitForTimeout(700);
+  const failedOpen = await ranged.evaluate(async () => {
+    const card = [...document.querySelectorAll("#homeGrid .home-book")].find(
+      (el) => el.textContent.includes("Unread"),
+    );
+    if (!card) return { missing: true };
+    card.querySelector("[data-open], .home-book-open").click();
+    await new Promise((resolve) => setTimeout(resolve, 6000));
+    return {
+      missing: false,
+      veil: !document.querySelector("#loading").hidden,
+      atHome: document.body.classList.contains("at-home"),
+      dialogOpen: document.querySelector("#dialog").open === true,
+      text: document.querySelector("#dialog").textContent.slice(0, 200),
+    };
+  });
+  if (
+    await check("a failed open takes the veil down", () => {
+      assert.equal(failedOpen.missing, false, "no unread book on the shelf");
+      assert.equal(
+        failedOpen.veil,
+        false,
+        "the veil is still covering the app",
+      );
+      assert.equal(failedOpen.atHome, true, "the reader stayed half-open");
+    })
+  )
+    pass(
+      `a failed open lands on the shelf${failedOpen.dialogOpen ? " with a relink offer" : ""}`,
+    );
+}
+
+// ─── 10. cancelling a render is not a stalled worker ───────────────────────
+{
+  // Zooming and turning quickly supersedes renders that are already running.
+  // Those cancellations used to be reported as a dead worker, which healed the
+  // reader (a full reopen) for no reason at all.
+  await ranged.evaluate(() => {
+    document.querySelector("#dialog").open &&
+      document.querySelector("#dialog").close();
+  });
+  // A healthy bridge again: the reader needs to open a real book for this.
+  await ranged.evaluate((payload) => {
+    const bytes = atob(payload);
+    const C = window.Capacitor;
+    C.nativePromise = (plugin, method, options) => {
+      if (method === "stat")
+        return Promise.resolve({ exists: true, size: bytes.length });
+      if (method === "persist") return Promise.resolve({ persisted: true });
+      if (method === "readRange") {
+        const start = Math.max(0, Math.min(bytes.length, options.offset));
+        const take = Math.max(
+          0,
+          Math.min(options.length, bytes.length - start),
+        );
+        return Promise.resolve({
+          data: btoa(bytes.slice(start, start + take)),
+          bytesRead: take,
+        });
+      }
+      return Promise.resolve({});
+    };
+    window.__flipvault.showHome();
+  }, second.toString("base64"));
+  await ranged.waitForTimeout(700);
+  const book = await ranged.evaluate(() => {
+    const card = [...document.querySelectorAll("#homeGrid .home-book")].find(
+      (el) => el.textContent.includes("xam"),
+    );
+    card?.querySelector("[data-open], .home-book-open")?.click();
+    return !!card;
+  });
+  if (book) {
+    await ranged.waitForFunction(
+      () => !document.body.classList.contains("at-home"),
+      null,
+      { timeout: 40000 },
+    );
+    await settle(ranged);
+    const before = await ranged.evaluate(() => window.__flipvault.page);
+    await ranged.evaluate(async () => {
+      // Three zooms in a row: each one supersedes the render before it.
+      for (const z of [2, 3, 4]) {
+        document
+          .querySelector("#bookSurface")
+          .style.setProperty("--zoom", String(z));
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      document.querySelector("#bookSurface").style.setProperty("--zoom", "1");
+    });
+    await ranged.evaluate(() => window.__flipvault.go(3));
+    await settle(ranged);
+    const after = await ranged.evaluate(() => ({
+      page: window.__flipvault.page,
+      toast: document.querySelector("#toast").textContent,
+      veil: !document.querySelector("#loading").hidden,
+    }));
+    if (
+      await check("a superseded render does not heal a healthy worker", () => {
+        assert.equal(after.veil, false, "the veil is up after a zoom");
+        assert.equal(after.page, 3, `page ${after.page} after navigating to 3`);
+        assert.doesNotMatch(after.toast, /Reconnecting/);
+        assert.ok(before >= 1);
+      })
+    )
+      pass("a cancelled render is not reported as a stalled worker");
+  }
 }
 
 // ─── 9. nothing threw along the way ────────────────────────────────────────
