@@ -59,6 +59,30 @@ const holdAt = async (x, y, ms = 520) => {
   await p.mouse.down();
   await p.waitForTimeout(ms);
 };
+/**
+ * Press and hold at a point until the selection bar opens, the way a finger
+ * would. On a loaded runner the first press can land while the veil is still
+ * up — the reader is finishing an open, or healing a stalled worker — and
+ * nothing gets selected; pressing again is what a reader would do too.
+ */
+async function holdUntilSelected(x, y, attempts = 4) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    await p.waitForFunction(() => document.querySelector("#loading")?.hidden);
+    await holdAt(x, y);
+    await p.mouse.up();
+    const opened = await p
+      .waitForFunction(
+        () => !document.querySelector("#selectionActions").hidden,
+        null,
+        { timeout: 3000 },
+      )
+      .then(() => true)
+      .catch(() => false);
+    if (opened) return true;
+    await p.waitForTimeout(350);
+  }
+  return false;
+}
 const selectedWords = async () =>
   (await p.locator("#selectionCount").getAttribute("aria-label")) || "";
 const pageNum = (n) =>
@@ -817,24 +841,18 @@ try {
     null,
     { timeout: 20000 },
   );
-  let selected = false;
-  for (let attempt = 0; attempt < 3 && !selected; attempt++) {
-    const box = await findWord();
-    if (!box) {
-      await p.waitForTimeout(250);
-      continue;
-    }
-    await holdAt(box.x + box.width / 2, box.y + box.height / 2);
-    await p.mouse.up();
-    selected = await p
-      .waitForFunction(
-        () => !document.querySelector("#selectionActions").hidden,
-        null,
-        { timeout: 3000 },
-      )
-      .then(() => true)
-      .catch(() => false);
+  // The text layer lays out after the canvas lands; give it a moment rather
+  // than racing it on a loaded runner.
+  let box = await findWord();
+  for (let attempt = 0; attempt < 8 && !box; attempt++) {
+    await p.waitForTimeout(300);
+    box = await findWord();
   }
+  assert.ok(box, "the page exposes a selectable word");
+  const selected = await holdUntilSelected(
+    box.x + box.width / 2,
+    box.y + box.height / 2,
+  );
   assert.ok(selected, "holding a word opens the selection bar");
   const copiedPassage = await p
     .locator("#selectionCount")
@@ -1273,14 +1291,11 @@ try {
     "the imported PDF exposes a visible selectable text run",
   );
   // A phone reader selects with a plain press and hold — no mode to switch on.
-  await holdAt(
+  const held = await holdUntilSelected(
     sampleTextBox.x + sampleTextBox.width / 2,
     sampleTextBox.y + sampleTextBox.height / 2,
   );
-  await p.mouse.up();
-  await p.waitForFunction(
-    () => !document.querySelector("#selectionActions").hidden,
-  );
+  assert.ok(held, "press and hold opens the selection bar on the page");
   assert.match(await selectedWords(), /word/);
   assert.ok(
     (await p.locator("#selectionCount").getAttribute("title")).length > 0,
