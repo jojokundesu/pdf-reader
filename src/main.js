@@ -137,6 +137,7 @@ import {
 } from "./text-search.js";
 import { lookupWord } from "./dictionary.js";
 import {
+  DEFAULT_LIBRARY,
   EMPTY_LIBRARY,
   artworkFromCanvas,
   newArtwork,
@@ -290,6 +291,9 @@ let pdf,
   rtl = false,
   zoom = 1,
   muted = false,
+  filmstripCollapsed = false,
+  trimMargins = false,
+  cropBoxes = new Map(),
   cache = new Map(),
   thumbs = new Map(),
   textCache = new Map(),
@@ -501,6 +505,7 @@ async function importPDF(
       const worker = readerWorker();
       let doc = null,
         cover = null,
+        pageCount = 0,
         c = null;
       try {
         const opened = await withTimeout(
@@ -516,6 +521,10 @@ async function importPDF(
         const pageResult = await withTimeout(doc.getPage(1), PAGE_TIMEOUT);
         if (!pageResult.ok)
           throw pageResult.error || new PdfStalled("reading a cover");
+        // Read the count while the document is alive: the old code asked for
+        // it after the finally had already destroyed the document, so every
+        // imported book was recorded as 0 pages.
+        pageCount = doc.numPages || 0;
         const p = pageResult.value,
           vp = p.getViewport({ scale: 0.35 });
         c = document.createElement("canvas");
@@ -528,9 +537,17 @@ async function importPDF(
         if (!painted.ok)
           throw painted.error || new PdfStalled("painting a cover");
         cover = c.toDataURL("image/webp", 0.7);
+        try {
+          p.cleanup?.();
+        } catch {
+          /* already released */
+        }
       } finally {
         releaseCanvas(c);
-        await doc?.destroy?.().catch(() => {});
+        // A destroyed document can wait forever on a worker that has already
+        // stopped answering; the worker is retired below either way.
+        await withTimeout(doc?.destroy?.(), DESTROY_TIMEOUT).catch(() => {});
+        doc = null;
         retireWorker(worker);
       }
       existing = {
@@ -538,7 +555,7 @@ async function importPDF(
         title: imported.title || file.name.replace(/\.[^.]+$/, ""),
         sourceName: file.name,
         sourceFormat: imported.format || "pdf",
-        pageCount: doc?.numPages || 0,
+        pageCount,
         fileSize: file.size,
         cover,
         importedAt: Date.now(),
@@ -745,8 +762,11 @@ function rangeTransportFor(reader) {
         } catch {
           /* already gone */
         }
+        // A missing file or a revoked grant travels as itself: offerRelink()
+        // tells the two apart, and "read-failed" would erase that.
         failOpen(
-          error instanceof RangeUnavailable
+          error instanceof RangeUnavailable ||
+            error instanceof sources.SourceUnavailable
             ? error
             : new RangeUnavailable("read-failed"),
         );
@@ -770,7 +790,15 @@ function rangeTransportFor(reader) {
  * deadline: `getDocument` on a dead worker must not hang the tap.
  */
 async function loadBookDocument(b) {
-  const info = await sources.rangeInfo(b).catch(() => null);
+  let info = null;
+  try {
+    info = await sources.rangeInfo(b);
+  } catch (error) {
+    // "the file is gone" and "we lost permission" are answers, not failures to
+    // read: falling back to a whole-file read here turned a missing book into a
+    // slow, confusing fetch and lost the reason offerRelink() needs.
+    if (error instanceof sources.SourceUnavailable) throw error;
+  }
   if (info) {
     let reader = null;
     try {
@@ -814,10 +842,14 @@ async function loadBookDocument(b) {
         };
       }
     } catch (error) {
+      reader?.abort();
+      // The file being gone (or its permission revoked) is not "this provider
+      // cannot seek": re-reading it whole cannot work either, and the reader
+      // needs the real reason so it can offer to relink.
+      if (error instanceof sources.SourceUnavailable) throw error;
       // A provider that cannot seek, or a bridge that cannot answer, is not a
       // broken book: read it in one piece instead. This is the path a phone
       // with an older plugin build takes.
-      reader?.abort();
       console.warn("Range open unavailable, reading the whole file", error);
     }
   }
@@ -853,6 +885,7 @@ async function loadBookDocument(b) {
 /** Drop everything that was true of the book that is leaving the stage. */
 function resetReaderRuntime() {
   ready = false;
+  thumbRetries.clear();
   turning = false;
   pendingNav = null;
   gesture = null;
@@ -875,6 +908,8 @@ function resetReaderRuntime() {
 function clearPageCache() {
   for (const entry of cache.values()) releaseEntry(entry);
   cache.clear();
+  // A crop belongs to a raster and to the size it was measured at.
+  cropBoxes.clear();
 }
 
 /**
@@ -1024,6 +1059,10 @@ async function openBook(b, { atPage = 0, heal = false } = {}) {
     setRailActive("reader");
     applyTheme();
     closeDrawer();
+    // The shutter has to be in place before the first fit: a shut strip gives
+    // the page 52 px more height, and measuring before it would open every book
+    // one size too small.
+    setFilmstripCollapsed(filmstripCollapsed, { persist: false });
     await render();
     buildFilm();
     // The book is readable the moment its pages and thumbnails exist; the
@@ -1056,6 +1095,181 @@ function isSpread() {
       (mode === "auto" && innerWidth > 1050 && innerHeight > 600))
   );
 }
+/**
+ * Where the ink actually is on a page, as a fraction of the page.
+ *
+ * Scans are mostly margin: a 15 mm gutter on every edge costs a third of the
+ * readable size on a phone. The box is found from row and column ink
+ * *projections* rather than from the outermost dark pixel, because a scanned
+ * page usually carries corner registration squares and a speckled border, and
+ * taking the outermost dark pixel would keep every one of them in frame.
+ *
+ * Outliers are rejected by mass, not by position: the box has to swallow all but
+ * 0.4 % of the page's ink, and a 3 %-square registration mark in a corner is far
+ * less than that. Then 2 % of breathing room is added back on each side, and a
+ * page that comes back suspiciously small (a blank page, a page whose only
+ * "ink" is a stray mark) is left uncropped.
+ */
+function computeInkBox(canvas) {
+  try {
+    // 360 samples across the page: enough that a line of type is still dense
+    // after the box filter (at 240 the thin strokes averaged away and only
+    // solid blocks — registration squares — survived the threshold).
+    const width = Math.min(360, canvas.width),
+      height = Math.round((width * canvas.height) / Math.max(1, canvas.width));
+    if (!(width >= 8 && height >= 8)) return null;
+    const small = document.createElement("canvas");
+    small.width = width;
+    small.height = height;
+    const ctx = small.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.drawImage(canvas, 0, 0, width, height);
+    const { data } = ctx.getImageData(0, 0, width, height);
+    const rows = new Uint32Array(height),
+      cols = new Uint32Array(width);
+    let mass = 0;
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const i = (y * width + x) * 4;
+        // Ink is anything that is not paper. Paper is near-white on almost every
+        // book a phone is asked to read; a cream stock still sits far above
+        // this threshold, and a photograph's mid-tones count as ink, which only
+        // ever makes the crop more generous. 200 rather than a deep 150 keeps
+        // anti-aliased type (grey after downsampling) on the ink side.
+        const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+        if (lum < 200) {
+          rows[y] += 1;
+          cols[x] += 1;
+          mass += 1;
+        }
+      }
+    }
+    small.width = 1;
+    small.height = 1;
+    if (mass < width * height * 0.0005) return null;
+    // How much ink a row (or column) must carry before it counts as content.
+    // The bar is a share of the *median* ink-bearing row, not of the densest one
+    // and not of the total: a page has hundreds of rows of type and only a few
+    // corner marks, so the median is the type. Four registration squares share
+    // the same handful of rows, which makes them look like a fat line to any
+    // peak- or mass-based bar.
+    const median = (counts) => {
+      const ink = [];
+      for (const count of counts) if (count) ink.push(count);
+      if (!ink.length) return 0;
+      ink.sort((a, b) => a - b);
+      return ink[Math.floor(ink.length / 2)];
+    };
+    const rowMed = median(rows),
+      colMed = median(cols),
+      rowBar = Math.max(2, rowMed * 0.5),
+      colBar = Math.max(2, colMed * 0.5),
+      // Content that is thinner than a full line — the last line of a
+      // paragraph, a footnote — is recovered by growing back out from the core
+      // box, but only across a gap of at most 2 % of the page: that is a line
+      // break, not the empty margin between the text and a corner mark.
+      rowLow = Math.max(1, rowMed * 0.2),
+      colLow = Math.max(1, colMed * 0.2),
+      rowGap = Math.max(2, Math.round(height * 0.02)),
+      colGap = Math.max(2, Math.round(width * 0.02));
+    let top = 0,
+      bottom = height - 1,
+      left = 0,
+      right = width - 1;
+    while (top < bottom && rows[top] < rowBar) top += 1;
+    while (bottom > top && rows[bottom] < rowBar) bottom -= 1;
+    while (left < right && cols[left] < colBar) left += 1;
+    while (right > left && cols[right] < colBar) right -= 1;
+    const grow = (counts, origin, start, limit, step, low, gapLimit) => {
+      let at = start,
+        gap = 0,
+        found = origin;
+      while (at >= 0 && at < limit && gap <= gapLimit) {
+        if (counts[at] >= low) {
+          found = at;
+          gap = 0;
+        } else gap += 1;
+        at += step;
+      }
+      return found;
+    };
+    top = grow(rows, top, top - 1, -1, -1, rowLow, rowGap);
+    bottom = grow(rows, bottom, bottom + 1, height, 1, rowLow, rowGap);
+    left = grow(cols, left, left - 1, -1, -1, colLow, colGap);
+    right = grow(cols, right, right + 1, width, 1, colLow, colGap);
+    const pad = 0.02,
+      box = {
+        x: Math.max(0, left / width - pad),
+        y: Math.max(0, top / height - pad),
+        w: 0,
+        h: 0,
+      };
+    box.w = Math.min(1 - box.x, (right + 1) / width + pad - box.x);
+    box.h = Math.min(1 - box.y, (bottom + 1) / height + pad - box.y);
+    // Nothing that carries real ink may be cropped away: a page whose box would
+    // leave more than a tenth of its ink outside (a frame, a marginal note, a
+    // running head) keeps its margins instead.
+    let inside = 0;
+    for (let y = top; y <= bottom; y++) inside += rows[y];
+    if (inside < mass * 0.9) return null;
+    // A page whose ink covers almost nothing is not a page with huge margins:
+    // cropping it would show three letters blown up to the full stage.
+    if (box.w < 0.06 || box.h < 0.06) return null;
+    if (box.w >= 0.995 && box.h >= 0.995) return null;
+    return box;
+  } catch {
+    return null;
+  }
+}
+/** The crop in force for a page, or null when margins are kept. */
+function cropFor(n) {
+  return trimMargins ? cropBoxes.get(n) || null : null;
+}
+/** A trimmed page keeps its crop until the paper changes size. */
+function rememberCrop(n, entry) {
+  if (!trimMargins || !entry?.canvas) return null;
+  if (!cropBoxes.has(n)) cropBoxes.set(n, computeInkBox(entry.canvas));
+  return cropBoxes.get(n);
+}
+/** Page-normalised highlight coordinates are stored untrimmed, always. */
+function uncropRect(rect, crop) {
+  if (!crop) return rect;
+  return {
+    x: crop.x + rect.x * crop.w,
+    y: crop.y + rect.y * crop.h,
+    w: rect.w * crop.w,
+    h: rect.h * crop.h,
+  };
+}
+function cropRect(rect, crop) {
+  if (!crop) return rect;
+  const x = (rect.x - crop.x) / crop.w,
+    y = (rect.y - crop.y) / crop.h;
+  return {
+    x,
+    y,
+    w: rect.w / crop.w,
+    h: rect.h / crop.h,
+  };
+}
+/** One page raster onto the reader's canvas, cropped if the margins are gone. */
+function paintEntry(canvas, entry, crop) {
+  if (!entry?.canvas) return;
+  const full = entry.canvas;
+  if (!crop) {
+    canvas.width = full.width;
+    canvas.height = full.height;
+    canvas.getContext("2d").drawImage(full, 0, 0);
+    return;
+  }
+  const sx = Math.round(crop.x * full.width),
+    sy = Math.round(crop.y * full.height),
+    sw = Math.max(1, Math.round(crop.w * full.width)),
+    sh = Math.max(1, Math.round(crop.h * full.height));
+  canvas.width = sw;
+  canvas.height = sh;
+  canvas.getContext("2d").drawImage(full, sx, sy, sw, sh, 0, 0, sw, sh);
+}
 function fitSize(n = page, aspectOverride = 0) {
   const stage = $("#stage"),
     spread = isSpread(),
@@ -1074,13 +1288,20 @@ function fitSize(n = page, aspectOverride = 0) {
   // In focus mode the toolbar and the thumbnail rail float above the page, so
   // the paper may use the whole stage. Only the glass margins (and, on wide
   // screens, the side rail) still take room away from the text column.
-  const reserveY = focused && compact ? 8 : 78;
-  const reserveX = compact ? (focused ? 10 : 38) : 170;
+  // A shut shutter leaves only the page controls along the bottom edge, so the
+  // paper may run almost to the foot of the screen.
+  const reserveY = focused && compact ? 8 : filmstripCollapsed ? 26 : 78;
+  // Edge to edge in focus mode: no rail, no toolbar gutter, nothing to reserve.
+  const reserveX = focused ? 0 : compact ? 38 : 170;
+  const trim = cropFor(n);
+  // Only the ink is on screen, so the page's shape is the ink's shape: the same
+  // stage then shows the text considerably larger.
+  const shape = trim ? aspect * (trim.w / trim.h) : aspect;
   const h = Math.min(
     stage.clientHeight - reserveY,
-    (stage.clientWidth - reserveX) / (aspect * (spread ? 2 : 1)),
+    (stage.clientWidth - reserveX) / (shape * (spread ? 2 : 1)),
   );
-  return { h: Math.max(140, h), w: Math.max(140, h) * aspect };
+  return { h: Math.max(140, h), w: Math.max(140, h) * shape };
 }
 const pageRenders = new Map();
 // How many page bitmaps we keep around. Each one is a full-resolution canvas,
@@ -1186,11 +1407,31 @@ async function getPageCanvas(n, scaleBoost = zoom) {
       viewport: vp,
       pdfPage: p,
     };
-    if (pdf === activeDocument && Math.abs(n - page) <= PAGE_CACHE_WINDOW) {
+    if (pdf !== activeDocument) {
+      // The book changed while this raster was being drawn: it belongs to a
+      // document nobody is reading any more.
+      releaseEntry(entry);
+      return null;
+    }
+    if (Math.abs(n - page) <= PAGE_CACHE_WINDOW) {
       const cachedEntry = cache.get(key);
       if (!cachedEntry || cachedEntry.res <= target) {
         if (cachedEntry && cachedEntry !== entry) releaseEntry(cachedEntry);
         cache.set(key, entry);
+      } else if (cachedEntry !== entry) {
+        // A sharper raster landed while this one was in flight; this one is
+        // already garbage.
+        releaseEntry(entry);
+        return cachedEntry;
+      }
+    } else if (n !== page) {
+      // Rendered for a preload and kept nowhere: the caller draws this canvas
+      // once, so the worker's decoded copy goes with it. The canvas itself is
+      // untouched — it is still on its way to the screen.
+      try {
+        p.cleanup?.();
+      } catch {
+        /* already released */
       }
     }
     return entry;
@@ -1282,7 +1523,7 @@ function themeFilter() {
   if (theme === "slate")
     return "invert(0.86) sepia(0.4) saturate(1.2) hue-rotate(180deg) brightness(1) contrast(1.02)";
   if (theme === "sepia")
-    return "sepia(0.5) saturate(1.12) contrast(1.04) brightness(0.95)";
+    return "brightness(0.72) sepia(0.58) saturate(1.25) contrast(0.94)";
   if (theme === "ink") return "grayscale(1) contrast(1.35)";
   return "none";
 }
@@ -1290,13 +1531,17 @@ function themeFilter() {
 function themeSheen() {
   if (theme === "dark" || theme === "slate") return 0.16;
   if (theme === "cream" || theme === "mocha") return 0.28;
+  // Warm paper that is already dimmed cannot take a bright highlight: the sheen
+  // used to be the brightest thing on screen in this theme.
+  if (theme === "sepia") return 0.38;
   return 0.65;
 }
 /** The back of a lifted sheet: paper, in whatever shade this reader uses. */
 function themePaper() {
   if (theme === "dark" || theme === "slate") return "#0d1210";
   if (theme === "cream" || theme === "mocha") return "#171310";
-  if (theme === "sepia") return "#f3e7d2";
+  // The same paper the sheet lifts from (see the sepia .page rule).
+  if (theme === "sepia") return "#dbc8a7";
   if (theme === "ink") return "#f2f2ef";
   return "#fdfbf7";
 }
@@ -1462,9 +1707,17 @@ async function renderTextLayer(n, entry, container) {
   container.dataset.page = n;
   const baseViewport = entry.pdfPage.getViewport({ scale: 1 });
   const page = pageElement(container);
+  const crop = cropFor(n);
   const cssWidth = page?.clientWidth || entry.viewport.width;
-  const cssScale = cssWidth / baseViewport.width || 1;
+  // With the margins trimmed the element is only the ink, so the text layer is
+  // laid out at the scale the *whole* page would need and then shifted by the
+  // crop origin: the spans stay where the glyphs are.
+  const cssScale =
+    (crop ? cssWidth / crop.w : cssWidth) / baseViewport.width || 1;
   container.style.setProperty("--scale-factor", cssScale);
+  container.style.transform = crop
+    ? `translate(${-crop.x * baseViewport.width * cssScale}px, ${-crop.y * baseViewport.height * cssScale}px)`
+    : "";
   textJobs += 1;
   try {
     const text = await withTimeout(
@@ -1809,8 +2062,12 @@ function renderHighlightOverlays() {
     entry.highlights.replaceChildren();
     const items = pageHighlights(entry.page);
     if (!items.length) continue;
+    const crop = cropFor(entry.page);
     for (const item of items) {
-      for (const rect of item.rects || []) {
+      for (const stored of item.rects || []) {
+        // The rectangles were saved against the whole page; the page on screen
+        // may be only its ink.
+        const rect = cropRect(stored, crop);
         const div = document.createElement("div");
         div.className = "text-highlight";
         div.style.left = `${rect.x * 100}%`;
@@ -1854,12 +2111,16 @@ async function highlightSelection() {
   const pageEl = pageElement(layer);
   const pageNumber = Number(layer?.dataset.page) || page;
   if (!pageEl) return;
+  const crop = cropFor(pageNumber);
+  // Selections are measured against what is on screen. They are stored against
+  // the whole page, so turning the margins back on cannot slide them off the
+  // words they mark.
   const rects = mergeRects(
     relativeRects(
       selectionRange.getClientRects(),
       pageEl.getBoundingClientRect(),
     ),
-  );
+  ).map((rect) => uncropRect(rect, crop));
   if (!rects.length) return;
   state.textHighlights ??= {};
   state.textHighlights[pageNumber] ??= [];
@@ -2141,15 +2402,13 @@ async function paintPages(token) {
   if (!entry || token !== renderToken) return;
   const spread = isSpread();
   $("#bookSurface").classList.toggle("spread", spread);
-  const size = fitSize(page, entry.aspect);
+  const crop = rememberCrop(page, entry),
+    size = fitSize(page, entry.aspect);
   $("#bookSurface").style.setProperty("--page-w", size.w + "px");
   $("#bookSurface").style.setProperty("--page-h", size.h + "px");
   $("#bookSurface").style.setProperty("--zoom", zoom);
   $("#bookViewport").classList.toggle("zoomed", zoom > 1);
-  const c = $("#pdfCanvas");
-  c.width = entry.canvas.width;
-  c.height = entry.canvas.height;
-  c.getContext("2d").drawImage(entry.canvas, 0, 0);
+  paintEntry($("#pdfCanvas"), entry, crop);
   $("#rightPage").dataset.page = page;
   // The page is readable from this line on, so nothing below may keep a veil up.
   hideVeil();
@@ -2163,10 +2422,7 @@ async function paintPages(token) {
     const leftNum = page > 1 ? page - 1 : Math.min(2, pdf.numPages);
     const left = await getPageCanvas(leftNum);
     if (!left || token !== renderToken) return;
-    const lc = $("#leftPdf");
-    lc.width = left.canvas.width;
-    lc.height = left.canvas.height;
-    lc.getContext("2d").drawImage(left.canvas, 0, 0);
+    paintEntry($("#leftPdf"), left, rememberCrop(leftNum, left));
     renderPageClips($("#leftUI"), leftNum);
     renderTextLayer(leftNum, left, $("#leftTextLayer")).catch(() => {});
     $("#leftPage").dataset.page = leftNum;
@@ -2237,6 +2493,9 @@ async function go(n, animate = false, playSound = true) {
   }
   const activePdf = pdf;
   page = n;
+  // A jump that is not a fold (a page number, a search hit, the filmstrip) must
+  // not leave a sheet from the previous turn in the air.
+  if (curl.running) curl.cancel();
   await render();
   if (playSound && pdf === activePdf && page === n) pageAudio.play();
   centerFilmOnPage("smooth");
@@ -2287,6 +2546,13 @@ async function turn(dir) {
       return;
     }
     pageAudio.play();
+    // A key press or a tap on the filmstrip has no finger to follow: give the
+    // sheet a little diagonal drift so it lifts from its corner like paper
+    // instead of sliding as a vertical line.
+    curl.move({
+      x: curl.p.x,
+      y: curl.p.y + (reverse ? -1 : 1) * current.height * 0.06,
+    });
     // The page is committed the moment the sheet starts to fall. The fold is a
     // picture of the old page lifting away, so what sits underneath is already
     // the next page: waiting for the sheet to come to rest meant half a second
@@ -2302,6 +2568,7 @@ async function turn(dir) {
       });
     curl.release(true, () => {}, {
       velocity: (reverse ? 1 : -1) * current.width * 9,
+      velocityY: (reverse ? -1 : 1) * current.height * 0.8,
     });
   } catch (e) {
     turning = false;
@@ -2407,6 +2674,15 @@ async function thumbnail(n) {
   }
   const url = c.toDataURL("image/webp", 0.65);
   releaseCanvas(c);
+  // The thumbnail cache holds the data URL, not the page: a filmstrip scrolled
+  // through a 500-page book used to leave every decoded page in worker RAM.
+  if (!cache.has(n)) {
+    try {
+      p.cleanup?.();
+    } catch {
+      /* already released */
+    }
+  }
   // A thumbnail that finished after the reader moved to another book used to
   // land in the new book's cache, which showed the wrong page.
   if (pdf !== activeDocument || !pdf) return url;
@@ -2473,8 +2749,62 @@ function centerFilmOnPage(behavior = "auto") {
   if (Math.abs(strip.scrollLeft - target) < 2) return;
   strip.scrollTo({ left: Math.max(0, target), behavior });
 }
+/**
+ * The thumbnail rail is a shutter, not a place to live: open by default, but a
+ * reader who shuts it means it, including after a restart. Shutting it gives
+ * the page the room the strip used to take.
+ */
+function setFilmstripCollapsed(collapsed, { persist = true } = {}) {
+  filmstripCollapsed = !!collapsed;
+  const strip = $("#filmstrip"),
+    toggle = $("#filmToggle");
+  if (strip) strip.hidden = filmstripCollapsed;
+  toggle?.classList.toggle("active", !filmstripCollapsed);
+  toggle?.setAttribute("aria-pressed", String(!filmstripCollapsed));
+  document.body.classList.toggle("film-collapsed", filmstripCollapsed);
+  const focused = document.body.classList.contains("focus-mode");
+  document.body.classList.toggle(
+    "focus-filmstrip",
+    focused && !filmstripCollapsed,
+  );
+  $("#toolFilmstrip")?.setAttribute(
+    "aria-pressed",
+    String(!filmstripCollapsed),
+  );
+  if (persist)
+    store
+      .put("settings", filmstripCollapsed, "filmstripCollapsed")
+      .catch(() => {});
+  if (!filmstripCollapsed) centerFilmOnPage();
+}
+/**
+ * Margins on or off. A scan's white border is not part of the book, and on a
+ * phone it is most of the screen; this makes the text the page.
+ */
+async function setTrimMargins(on) {
+  trimMargins = !!on;
+  document.body.classList.toggle("trim-margins", trimMargins);
+  await store.put("settings", trimMargins, "trimMargins").catch(() => {});
+  if (pdf) {
+    clearPageCache();
+    dropComposites();
+    await render().catch(() => {});
+  }
+}
+/** Re-measure after the shutter moves: the page it reveals is a new size. */
+function refitAfterShutter() {
+  clearPageCache();
+  dropComposites();
+  render().catch(fail);
+  setTimeout(() => {
+    clearPageCache();
+    render().catch(fail);
+  }, 120);
+}
 function buildFilm() {
   if (!pdf) return;
+  // A shut shutter stays shut across books and restarts.
+  setFilmstripCollapsed(filmstripCollapsed, { persist: false });
   filmObserver?.disconnect();
   $("#filmstrip").innerHTML = Array.from(
     { length: pdf.numPages },
@@ -2823,6 +3153,7 @@ async function showHome() {
   thumbQueue.length = 0;
   textCache.clear();
   thumbs.clear();
+  thumbRetries.clear();
   clearPageCache();
   dropComposites();
   renderToken += 1;
@@ -2974,6 +3305,14 @@ async function pageText(n) {
     // item array (one object per glyph run) was kept for every page and cost
     // more than the text it described.
     textCache.set(n, canonicalPageText(content.items));
+    if (!cache.has(n) && pdf) {
+      // Searching a long book decodes page after page; the text is what stays.
+      try {
+        (await withTimeout(chapter.value.cleanup?.(), PAGE_TIMEOUT)).ok;
+      } catch {
+        /* already released */
+      }
+    }
   }
   return textCache.get(n);
 }
@@ -3142,6 +3481,8 @@ function themeLabel() {
   return THEMES.find(([id]) => id === theme)?.[2] || "Original paper";
 }
 function applyTheme() {
+  // A sheet already in the air carries the old paper: let it land first.
+  if (curl.running) curl.cancel();
   document.documentElement.dataset.theme = theme;
   const label = $("#theme span");
   if (label) label.textContent = themeLabel();
@@ -3176,7 +3517,7 @@ function showThemes() {
       )
       .join(
         "",
-      )}</div><button id="openBackgrounds" class="menu-item">${icon("image")}Background images…</button><label class="menu-item small"><input id="preserveImages" type="checkbox" ${document.body.classList.contains("preserve-images") ? "checked" : ""}> Preserve images in dark mode</label>`,
+      )}</div><button id="openBackgrounds" class="menu-item">${icon("image")}Background images…</button><label class="menu-item small"><input id="preserveImages" type="checkbox" ${document.body.classList.contains("preserve-images") ? "checked" : ""}> Preserve images in dark mode</label><label class="menu-item small"><input id="trimMargins" type="checkbox" ${trimMargins ? "checked" : ""}> Trim page margins</label>`,
   );
   $$("[data-theme]")
     .filter((el) => el.tagName === "BUTTON")
@@ -3202,6 +3543,10 @@ function showThemes() {
     $("#popover").hidden = true;
     showBackgrounds();
   };
+  $("#trimMargins").onchange = run(async (e) => {
+    await setTrimMargins(e.target.checked);
+    $("#popover").hidden = true;
+  });
   $("#preserveImages").onchange = run(async (e) => {
     document.body.classList.toggle("preserve-images", e.target.checked);
     await store.put("settings", e.target.checked, "preserveImages");
@@ -3420,20 +3765,37 @@ async function addArtworkFromPdf(file) {
   $("#confirmArtworkPage").onclick = run(async () => {
     const requested = Math.max(1, Number($("#artworkPage").value) || 1);
     const data = await file.arrayBuffer();
-    const doc = await pdfjs.getDocument({ data }).promise;
+    // Its own worker, the reader's own options: this document is a picture
+    // grab, and it must neither join nor disturb the book on screen.
+    const worker = readerWorker();
+    let doc = null,
+      canvas = null,
+      source = null;
     try {
+      const opened = await withTimeout(
+        pdfjs.getDocument({ ...pdfOptions, data, worker }).promise,
+        OPEN_TIMEOUT,
+      );
+      if (!opened.ok) throw opened.error || new PdfStalled("reading artwork");
+      doc = opened.value;
       const number = Math.min(requested, doc.numPages);
-      const source = await doc.getPage(number);
+      const pageResult = await withTimeout(doc.getPage(number), PAGE_TIMEOUT);
+      if (!pageResult.ok)
+        throw pageResult.error || new PdfStalled(`artwork ${number}`);
+      source = pageResult.value;
       const base = source.getViewport({ scale: 1 });
       const scale = Math.min(3, 1800 / Math.max(base.width, base.height));
       const viewport = source.getViewport({ scale });
-      const canvas = document.createElement("canvas");
+      canvas = document.createElement("canvas");
       canvas.width = Math.round(viewport.width);
       canvas.height = Math.round(viewport.height);
-      await source.render({
-        canvasContext: canvas.getContext("2d"),
-        viewport,
-      }).promise;
+      const painted = await withTimeout(
+        source.render({ canvasContext: canvas.getContext("2d"), viewport })
+          .promise,
+        RENDER_TIMEOUT,
+      );
+      if (!painted.ok)
+        throw painted.error || new PdfStalled("painting the artwork");
       const prepared = artworkFromCanvas(canvas, file.name);
       const image = newArtwork({
         ...prepared,
@@ -3446,7 +3808,17 @@ async function addArtworkFromPdf(file) {
       toast(`Page ${number} is now your ${label} background.`);
       showBackgrounds(surface);
     } finally {
-      doc.destroy?.();
+      // The page raster, the decoded page and the document (and its worker) all
+      // go, on the happy path and on every failure path.
+      releaseCanvas(canvas);
+      try {
+        source?.cleanup?.();
+      } catch {
+        /* already released */
+      }
+      await withTimeout(doc?.destroy?.(), DESTROY_TIMEOUT);
+      doc = null;
+      retireWorker(worker);
     }
   });
 }
@@ -3688,16 +4060,15 @@ async function studySummary() {
     const jpeg = await new Promise((resolve) =>
       scratch.toBlob(resolve, "image/jpeg", 0.88),
     );
+    // Sizes first: releaseCanvas() zeroes the canvas, and this page was laid
+    // out from the *released* 1×1 canvas — a 1×66 pt page with a 1 px image.
+    const pageW = scratch.width,
+      pageH = scratch.height;
     releaseCanvas(scratch);
     if (!jpeg) continue;
-    const p = out.addPage([scratch.width, scratch.height + 65]);
+    const p = out.addPage([pageW, pageH + 65]);
     const image = await out.embedJpg(await jpeg.arrayBuffer());
-    p.drawImage(image, {
-      x: 0,
-      y: 65,
-      width: scratch.width,
-      height: scratch.height,
-    });
+    p.drawImage(image, { x: 0, y: 65, width: pageW, height: pageH });
     // A study page the reader is not looking at has no reason to stay in the
     // composite cache: hand its pixels back as soon as it is embedded.
     const cached = composites.get(n);
@@ -3760,9 +4131,18 @@ function referenceBox() {
   return fallback;
 }
 
+/* The smallest a reference window may be and still be a window: two 38 px grips
+   and a header that can still be read, with room left for a page. */
+const REFERENCE_MIN = { width: 150, height: 160 };
 function clampReference(box) {
-  const width = Math.max(190, Math.min(box.width, innerWidth - 16));
-  const height = Math.max(180, Math.min(box.height, innerHeight - 90));
+  const width = Math.max(
+    REFERENCE_MIN.width,
+    Math.min(box.width, innerWidth - 16),
+  );
+  const height = Math.max(
+    REFERENCE_MIN.height,
+    Math.min(box.height, innerHeight - 90),
+  );
   return {
     width,
     height,
@@ -3780,6 +4160,7 @@ function applyReferenceBox(box, { persist = true } = {}) {
   panel.style.height = `${safe.height}px`;
   panel.style.right = "auto";
   panel.style.bottom = "auto";
+  fitReferenceCanvas();
   // localStorage is synchronous and serialises the whole value: writing it on
   // every pointermove frame made a panel drag stutter.
   if (persist) {
@@ -3790,6 +4171,29 @@ function applyReferenceBox(box, { persist = true } = {}) {
     }
   }
   return safe;
+}
+
+/**
+ * Size the reference page to its window.
+ *
+ * The canvas keeps its raster resolution; only its CSS box is fitted, with one
+ * scale for both axes so the page is never squashed. `Math.min` of the two
+ * ratios is the whole point: a 160×180 window shows a 160 px-wide page, not a
+ * canvas spilling past the panel and hiding its own buttons.
+ */
+function fitReferenceCanvas() {
+  const panel = $("#reference"),
+    body = panel?.querySelector(".reference-body"),
+    c = $("#referenceCanvas");
+  if (!panel || !body || !c || panel.hidden) return;
+  const source = { w: c.width, h: c.height };
+  if (!(source.w > 1 && source.h > 1)) return;
+  const boxW = body.clientWidth - 16,
+    boxH = body.clientHeight - 16;
+  if (!(boxW > 0 && boxH > 0)) return;
+  const scale = Math.min(boxW / source.w, boxH / source.h, 4);
+  c.style.width = `${Math.max(1, Math.round(source.w * scale))}px`;
+  c.style.height = `${Math.max(1, Math.round(source.h * scale))}px`;
 }
 
 async function showReference(n) {
@@ -3805,6 +4209,7 @@ async function showReference(n) {
   c.width = entry.canvas.width;
   c.height = entry.canvas.height;
   c.getContext("2d").drawImage(entry.canvas, 0, 0);
+  fitReferenceCanvas();
   // A reference page is usually far from the page being read, so the cache
   // never kept it: hand its bitmap and its decoded page straight back.
   if (!cache.has(referencePage)) releaseEntry(entry);
@@ -4090,15 +4495,8 @@ function openReaderTools() {
   act("toolBookmark", () => editClip());
   act("toolSound", () => $("#sound").click());
   $("#toolFilmstrip").onclick = () => {
-    const show = $("#filmstrip").hidden;
-    $("#filmstrip").hidden = !show;
-    document.body.classList.toggle(
-      "focus-filmstrip",
-      show && document.body.classList.contains("focus-mode"),
-    );
-    $("#filmToggle").classList.toggle("active", show);
-    $("#toolFilmstrip").setAttribute("aria-pressed", String(show));
-    centerFilmOnPage();
+    setFilmstripCollapsed(!filmstripCollapsed);
+    refitAfterShutter();
   };
   $("#toolGoToPage").onclick = () => {
     close();
@@ -4225,6 +4623,11 @@ async function prepareCurl(g) {
     const current = curlSheet(now),
       next = curlSheet(upcoming);
     if (!pointers.has(g.pointerId) && !g.releaseEvent) return;
+    // The sheet has to exist before anything reads its height.
+    if (!current || !next) {
+      g.blocked = true;
+      return;
+    }
     const y = g.anchorY;
     const anchor = g.interior
       ? y * current.height
@@ -4233,10 +4636,6 @@ async function prepareCurl(g) {
         : y > 0.78
           ? current.height
           : y * current.height;
-    if (!current || !next) {
-      g.blocked = true;
-      return;
-    }
     if (!startCurl(current, next, anchor, g.reverse)) {
       g.blocked = true;
       return;
@@ -4447,6 +4846,11 @@ async function pointerEnd(e, cancel = false) {
       distance = Math.hypot(e.clientX - g.startX, e.clientY - g.startY),
       vx = flick * (g.reverse ? -1 : 1),
       progress = turnProgress(curl.w, curl.p.x, g.reverse);
+    // The finger moved in CSS pixels; the sheet lives in its own raster pixels,
+    // which are 2–4× larger on a phone. Without this the throw was scaled away.
+    const pageRect = $("#rightPage").getBoundingClientRect(),
+      scaleX = pageRect.width ? curl.w / pageRect.width : 1;
+    const canvasVelocity = flick * 1000 * scaleX;
     const complete = completeTurn({
       canceled: cancel,
       interior: g.interior,
@@ -4466,7 +4870,7 @@ async function pointerEnd(e, cancel = false) {
     if (complete) render().catch(fail);
     // A finger moving right pulls the sheet right: the same sign for both
     // fold directions, because a backward fold *is* the sheet going right.
-    curl.release(complete, () => {}, { velocity: flick * 1000 });
+    curl.release(complete, () => {}, { velocity: canvasVelocity });
     return;
   }
   if (cancel) {
@@ -4501,6 +4905,7 @@ surface.addEventListener(
   run((e) => pointerEnd(e, true)),
 );
 async function setZoom(z) {
+  if (curl.running) curl.cancel();
   zoom = Math.max(1, Math.min(4, z));
   surface.style.setProperty("--zoom", zoom);
   $("#bookViewport").classList.toggle("zoomed", zoom > 1);
@@ -4720,15 +5125,28 @@ async function importLinkedPDF(pick, { open = false, stay = false } = {}) {
       await store.put("pdfFiles", existing);
     }
     if (open) {
-      // Hand the parsed document over: no second read, no second parse.
+      // Hand the parsed document over: no second read, no second parse. The
+      // previous hand-off was never consumed (another tap opened something
+      // else), so its document and worker go first — otherwise every such tap
+      // leaked a worker.
+      if (pendingDoc) {
+        pendingDoc.reader?.abort?.();
+        await pendingDoc.task?.destroy?.().catch(() => {});
+        retireWorker(pendingDoc.worker);
+        pendingDoc = null;
+      }
       pendingDoc = { pdfHash: hash, doc, task, transport, reader, worker };
       doc = null;
       task = null;
+      worker = null;
       await openBook(existing);
     } else {
       // The catalog entry is complete; this document was only needed for its
-      // page count and cover.
+      // page count and cover. Its reader and its worker go with it.
+      reader.abort();
       await task.destroy().catch(() => {});
+      retireWorker(worker);
+      worker = null;
       task = null;
       doc = null;
       if (!stay) await renderHome();
@@ -4742,8 +5160,12 @@ async function importLinkedPDF(pick, { open = false, stay = false } = {}) {
     doc = null;
     retireWorker(worker);
     // Only a provider that cannot answer a range is worth re-reading in one
-    // piece. Everything else is a real failure and is reported as one.
-    if (!(error instanceof RangeUnavailable)) {
+    // piece. A missing book, a revoked grant and every other error are real
+    // answers and are reported as such.
+    if (
+      error instanceof sources.SourceUnavailable ||
+      !(error instanceof RangeUnavailable)
+    ) {
       console.warn("Linked import failed", error);
       throw error;
     }
@@ -4793,15 +5215,8 @@ on("focus", () => {
   }, 240);
 });
 on("filmToggle", () => {
-  $("#filmstrip").hidden = !$("#filmstrip").hidden;
-  if (document.body.classList.contains("focus-mode"))
-    document.body.classList.toggle("focus-filmstrip", !$("#filmstrip").hidden);
-  $("#filmToggle").classList.toggle("active", !$("#filmstrip").hidden);
-  centerFilmOnPage();
-  setTimeout(() => {
-    clearPageCache();
-    render().catch(fail);
-  }, 100);
+  setFilmstripCollapsed(!filmstripCollapsed);
+  refitAfterShutter();
 });
 $("#pageInput").onchange = run((e) => go(+e.target.value));
 $("#drawerBackdrop").onclick = closeDrawer;
@@ -4884,9 +5299,11 @@ function syncFocusWithViewport() {
 }
 window.addEventListener("resize", () => {
   clearTimeout(resizeTimer);
+  if (curl.running) curl.cancel();
   resizeTimer = setTimeout(() => {
     if (!pdf) return;
     syncFocusWithViewport();
+    if (!$("#reference").hidden) fitReferenceCanvas();
     clearPageCache();
     dropComposites();
     render().catch(fail);
@@ -4989,6 +5406,15 @@ async function openWithUrl(url) {
   } catch {
     /* a stray % in a provider's path is not a reason to refuse the file */
   }
+  // A PDF Android handed us with a durable grant needs no copy at all: link
+  // it and open it straight from where it already lives. Reading it through
+  // `convertFileSrc` first meant a 100 MB share was copied into WebView RAM
+  // before the reader had even looked at it.
+  const adopted = await sources.adoptUri(url, guessedName).catch(() => null);
+  if (adopted && /\.pdf$/i.test(adopted.name || "")) {
+    adopted.persisted = true;
+    if (await importLinkedPDF(adopted, { open: true })) return true;
+  }
   const response = await fetch(Capacitor.convertFileSrc(url));
   if (!response.ok) throw new Error("That document could not be opened.");
   const blob = await response.blob();
@@ -5007,27 +5433,22 @@ async function openWithUrl(url) {
   const file = new File([blob], name, { type: blob.type || "application/pdf" });
   if (!supportsBook(file.name)) {
     toast("That file type is not supported yet.");
-    return;
+    return false;
   }
   // If Android lets us keep the file itself, remember it instead of copying
   // the shared document into the vault.
-  const picked = await sources.adoptUri(url, name).catch(() => null);
-  await importPDF(file, { picked });
+  await importPDF(file, { picked: adopted });
+  return true;
 }
 
+/** Register the app-level listeners. Returns the module for the launch URL. */
 async function listenForSharedDocuments() {
-  if (!store.isNative()) return;
+  if (!store.isNative()) return null;
   let App;
   try {
     ({ App } = await import("@capacitor/app"));
   } catch {
-    return;
-  }
-  try {
-    const launch = await App.getLaunchUrl();
-    if (launch?.url) await openWithUrl(launch.url);
-  } catch {
-    /* no launch URL */
+    return null;
   }
   App.addListener("appUrlOpen", (event) => {
     openWithUrl(event.url).catch(fail);
@@ -5048,6 +5469,7 @@ async function listenForSharedDocuments() {
     rotateArtwork();
     resumeFromBackground();
   }).catch(() => {});
+  return App;
 }
 
 async function init() {
@@ -5056,8 +5478,15 @@ async function init() {
   // from another app during the first launch used to arrive before these
   // listeners existed, and did nothing at all.
   await installBackHandler();
-  await listenForSharedDocuments().catch(() => {});
+  // Only the listeners here: a cold "Open with" launch used to be handled at
+  // this point, opened the shared book against uninitialised settings, and was
+  // then torn down by the showHome()/resume that follows. The launch URL is
+  // read once everything is ready, and a book it opened wins over the shelf.
+  const sharedApp = await listenForSharedDocuments().catch(() => null);
   muted = !!(await store.get("settings", "pageSoundMuted"));
+  filmstripCollapsed = !!(await store.get("settings", "filmstripCollapsed"));
+  trimMargins = !!(await store.get("settings", "trimMargins"));
+  document.body.classList.toggle("trim-margins", trimMargins);
   pageAudio.setMuted(muted);
   pageAudio.setBackgrounded(document.hidden);
   updateSoundButton();
@@ -5068,10 +5497,13 @@ async function init() {
     ? savedBackground
     : "black";
   applyBackground();
-  artwork = {
-    ...EMPTY_LIBRARY,
-    ...((await store.get("settings", "backgroundLibrary")) || {}),
-  };
+  // `undefined` means the reader has never chosen; a stored `null` means they
+  // chose "No background" and must not be handed the built-in room again.
+  const savedLibrary = await store.get("settings", "backgroundLibrary");
+  artwork =
+    savedLibrary === undefined
+      ? { ...DEFAULT_LIBRARY }
+      : { ...EMPTY_LIBRARY, ...savedLibrary };
   applyArtwork();
   document.body.classList.toggle(
     "preserve-images",
@@ -5085,8 +5517,21 @@ async function init() {
   // the reader was open (a brief minimise, a memory trim) resumes that book
   // instead, so the reader never loses its place; an explicit trip to the
   // library clears the marker.
-  const resumeHash = rememberReaderHash();
-  document.body.classList.add("at-home");
+  // A file shared into the app before it started: `Open with` hands it over as
+  // the launch URL. Handled here — settings, background and the sample book
+  // already exist — and it wins over the shelf and over the resume marker, so
+  // the book opens once, on a reader that is fully awake.
+  let launchedBook = false;
+  if (sharedApp) {
+    try {
+      const launch = await sharedApp.getLaunchUrl();
+      if (launch?.url) launchedBook = await openWithUrl(launch.url);
+    } catch {
+      /* no launch URL */
+    }
+  }
+  const resumeHash = launchedBook ? null : rememberReaderHash();
+  if (!launchedBook) document.body.classList.add("at-home");
   // Import the sample book before the library paints so the first frame
   // already shows a cover and a Continue-reading card.
   if (!(await store.all("pdfFiles")).length) {
@@ -5098,14 +5543,14 @@ async function init() {
       { open: false },
     );
   }
-  await showHome();
+  if (!launchedBook) await showHome();
   if (resumeHash) {
     const recent = await store.get("pdfFiles", resumeHash);
     if (recent) await openBook(recent);
   }
   // The guided tour belongs to the very first open only; dismissing it once
   // (skip, finish or the close button) is enough for it never to return.
-  if (!resumeHash && !(await tutorialSeenFlag())) {
+  if (!resumeHash && !launchedBook && !(await tutorialSeenFlag())) {
     await markTutorialSeen();
     showTutorial(0);
   }

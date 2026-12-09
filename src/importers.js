@@ -574,54 +574,68 @@ async function importDjvu(file, sourceData) {
       throw Error("This DjVu document has more than 2,000 pages.");
     for (let i = 0; i < count; i++) {
       const sourcePage = djvuDocument.page(i);
-      const nativeDpi = Math.max(72, Math.min(300, sourcePage.dpi() || 300));
-      const baseW = sourcePage.width_at(72),
-        baseH = sourcePage.height_at(72);
-      if (!baseW || !baseH)
-        throw Error(`DjVu page ${i + 1} has invalid dimensions.`);
-      const requestedDpi = Math.min(144, nativeDpi);
-      const pixelsAtDpi = baseW * baseH * (requestedDpi / 72) ** 2;
-      const shrink = Math.min(
-        1,
-        3000 / ((Math.max(baseW, baseH) * requestedDpi) / 72),
-        Math.sqrt(4_500_000 / pixelsAtDpi),
-      );
-      const dpi = Math.max(1, requestedDpi * shrink);
-      const w = sourcePage.width_at(dpi),
-        h = sourcePage.height_at(dpi);
-      if (!w || !h || w * h > 4_600_000)
-        throw Error(`DjVu page ${i + 1} exceeds the safe render size.`);
-      const pix = sourcePage.render(dpi);
-      const canvas = document.createElement("canvas");
-      canvas.width = w;
-      canvas.height = h;
-      canvas
-        .getContext("2d")
-        .putImageData(new ImageData(new Uint8ClampedArray(pix), w, h), 0, 0);
-      const png = await new Promise((resolve, reject) =>
-        canvas.toBlob(
-          (b) =>
-            b
-              ? b.arrayBuffer().then(resolve)
-              : reject(Error("Could not convert a DjVu page.")),
-          "image/png",
-        ),
-      );
-      const image = await doc.embedPng(png);
-      const scale = Math.min(
-        1,
-        3000 / Math.max(w, h),
-        Math.sqrt(4_500_000 / (w * h)),
-      );
-      const width = w * scale,
-        height = h * scale;
-      const pdfPage = doc.addPage([width, height]);
-      pdfPage.drawImage(image, { x: 0, y: 0, width, height });
-      // The page's pixels are inside the PDF now; a 2000-page scan cannot keep
-      // every temporary canvas and every decoded DjVu page alive until the end.
-      canvas.width = 1;
-      canvas.height = 1;
-      sourcePage.free?.();
+      // One page at a time, and always on the way out: a page that turns out to
+      // be invalid (or whose PNG fails) used to stay allocated in the wasm heap
+      // for the rest of the import.
+      let canvas = null;
+      try {
+        const nativeDpi = Math.max(72, Math.min(300, sourcePage.dpi() || 300));
+        const baseW = sourcePage.width_at(72),
+          baseH = sourcePage.height_at(72);
+        if (!baseW || !baseH)
+          throw Error(`DjVu page ${i + 1} has invalid dimensions.`);
+        const requestedDpi = Math.min(144, nativeDpi);
+        const pixelsAtDpi = baseW * baseH * (requestedDpi / 72) ** 2;
+        const shrink = Math.min(
+          1,
+          3000 / ((Math.max(baseW, baseH) * requestedDpi) / 72),
+          Math.sqrt(4_500_000 / pixelsAtDpi),
+        );
+        const dpi = Math.max(1, requestedDpi * shrink);
+        const w = sourcePage.width_at(dpi),
+          h = sourcePage.height_at(dpi);
+        if (!w || !h || w * h > 4_600_000)
+          throw Error(`DjVu page ${i + 1} exceeds the safe render size.`);
+        const pix = sourcePage.render(dpi);
+        canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        canvas
+          .getContext("2d")
+          .putImageData(new ImageData(new Uint8ClampedArray(pix), w, h), 0, 0);
+        const png = await new Promise((resolve, reject) =>
+          canvas.toBlob(
+            (b) =>
+              b
+                ? b.arrayBuffer().then(resolve)
+                : reject(Error("Could not convert a DjVu page.")),
+            "image/png",
+          ),
+        );
+        const image = await doc.embedPng(png);
+        const scale = Math.min(
+          1,
+          3000 / Math.max(w, h),
+          Math.sqrt(4_500_000 / (w * h)),
+        );
+        const width = w * scale,
+          height = h * scale;
+        const pdfPage = doc.addPage([width, height]);
+        pdfPage.drawImage(image, { x: 0, y: 0, width, height });
+      } finally {
+        // The page's pixels are inside the PDF now; a 2000-page scan cannot
+        // keep every temporary canvas and every decoded DjVu page alive until
+        // the end.
+        if (canvas) {
+          canvas.width = 1;
+          canvas.height = 1;
+        }
+        try {
+          sourcePage.free?.();
+        } catch {
+          /* already freed */
+        }
+      }
       if (i % 3 === 2) await new Promise((resolve) => setTimeout(resolve, 0));
     }
     const title = safeTitle(file.name);

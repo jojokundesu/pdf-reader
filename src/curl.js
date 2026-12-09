@@ -108,6 +108,14 @@ export class PageCurl {
       ? Math.max(0.5, next.x)
       : Math.min(this.w - 0.5, next.x);
     next.y = Math.max(0, Math.min(this.h, next.y));
+    // A crease is a line from the anchor to the finger. If the finger drifts
+    // mostly vertically, that line turns towards horizontal and the fold reads
+    // as a wall-calendar page. Near the spine the vertical travel is bounded by
+    // the horizontal one, so the crease keeps its slope.
+    const spanX = Math.abs(next.x - this.c.x);
+    const maxDy = Math.max(this.h * 0.12, spanX);
+    const dy = next.y - this.c.y;
+    if (Math.abs(dy) > maxDy) next.y = this.c.y + Math.sign(dy) * maxDy;
     this.p = next;
     if (!this.drawFrame)
       this.drawFrame = requestAnimationFrame(() => {
@@ -263,7 +271,11 @@ export class PageCurl {
       this.p.y = dest.y + settleOffset(y0, vy0, t);
       this.draw();
       const left = Math.hypot(dest.x - this.p.x, dest.y - this.p.y);
-      if (left < 0.6) {
+      // A completed turn is over once the sheet has cleared the page: letting
+      // it coast to SETTLE_MAX_MS kept an invisible canvas painting.
+      const cleared =
+        complete && (this.reverse ? this.p.x >= dest.x : this.p.x <= dest.x);
+      if (cleared || left < 0.6) {
         this.cancel();
         onfinish(complete);
         return;
