@@ -169,6 +169,19 @@ export async function adoptUri(uri, name = "") {
 export async function fileFor(picked) {
   if (picked.kind === "handle") return picked.handle.getFile();
   if (picked.kind === "uri") {
+    // The plugin path: read the original in bounded windows instead of turning
+    // it into an http response, a blob and an array buffer inside the WebView.
+    const reader = await rangeReader(picked).catch(() => null);
+    if (reader) {
+      try {
+        const bytes = await reader.bytes();
+        return new File([bytes], picked.name || "Book.pdf", {
+          type: "application/pdf",
+        });
+      } catch (error) {
+        if (error instanceof SourceUnavailable) throw error;
+      }
+    }
     const response = await fetch(Capacitor.convertFileSrc(picked.uri));
     if (!response.ok) throw new SourceUnavailable("missing");
     const blob = await response.blob();
@@ -236,6 +249,28 @@ export async function forgetSource(pdfHash) {
 const referenceOf = (record) =>
   record?.source ?? (record?.kind ? record : null);
 
+/**
+ * What the plugin's failure means.
+ *
+ * The plugin reports a code, and the code is the answer: a file that is gone or
+ * whose grant was revoked needs the relink dialog, while a provider that can
+ * only stream needs the whole-file path. Reading the message text instead made
+ * a revoked book look unseekable, so the app re-read a file it could not open
+ * and failed the second, slower way.
+ */
+function rangeError(error) {
+  const code = String(error?.code || "").toUpperCase();
+  const message = String(error?.message || "");
+  if (code === "SOURCE_MISSING") return new SourceUnavailable("missing");
+  if (code === "SOURCE_PERMISSION") return new SourceUnavailable("permission");
+  if (code === "RANGE_UNSUPPORTED") return new RangeUnavailable("unseekable");
+  if (/permission|denied|not allowed/i.test(message))
+    return new SourceUnavailable("permission");
+  if (/seek|range|unsupported|stream/i.test(message))
+    return new RangeUnavailable("unseekable");
+  return new SourceUnavailable("missing");
+}
+
 const decodeBase64 = (data) => {
   if (!data) return new Uint8Array(0);
   const binary = atob(data);
@@ -259,13 +294,19 @@ export async function readRange(record, offset, length) {
     const handle = record?.pdfHash ? await handleFor(record.pdfHash) : null;
     if (!handle) throw new RangeUnavailable("no-handle");
     try {
+      // A handle whose permission was revoked is a book that needs relinking,
+      // not a provider that cannot seek.
+      const permission = await handle.queryPermission?.({ mode: "read" });
+      if (permission === "denied") throw new SourceUnavailable("permission");
       const file = await handle.getFile();
       return new Uint8Array(
         await file.slice(offset, offset + length).arrayBuffer(),
       );
     } catch (error) {
       if (error instanceof SourceUnavailable) throw error;
-      throw new SourceUnavailable("missing");
+      throw new SourceUnavailable(
+        error?.name === "NotAllowedError" ? "permission" : "missing",
+      );
     }
   }
   if (reference?.kind === "uri") {
@@ -279,10 +320,7 @@ export async function readRange(record, offset, length) {
       });
       return decodeBase64(out?.data);
     } catch (error) {
-      const reason = String(error?.message || error);
-      if (/seek|range|unsupported/i.test(reason))
-        throw new RangeUnavailable("unseekable");
-      throw new SourceUnavailable("missing");
+      throw rangeError(error);
     }
   }
   throw new SourceUnavailable("unsupported");
@@ -296,15 +334,22 @@ export async function sourceSize(record) {
     const handle = record?.pdfHash ? await handleFor(record.pdfHash) : null;
     if (!handle) throw new SourceUnavailable("missing");
     try {
+      const permission = await handle.queryPermission?.({ mode: "read" });
+      if (permission === "denied") throw new SourceUnavailable("permission");
       return (await handle.getFile()).size;
-    } catch {
-      throw new SourceUnavailable("missing");
+    } catch (error) {
+      if (error instanceof SourceUnavailable) throw error;
+      throw new SourceUnavailable(
+        error?.name === "NotAllowedError" ? "permission" : "missing",
+      );
     }
   }
   if (reference.kind === "uri") {
     const plugin = (await pluginBox())?.plugin;
     if (!plugin?.stat) throw new RangeUnavailable("no-stat");
-    const info = await plugin.stat({ uri: reference.uri }).catch(() => null);
+    const info = await plugin.stat({ uri: reference.uri }).catch((error) => {
+      throw rangeError(error);
+    });
     if (!info?.exists) throw new SourceUnavailable("missing");
     return info.size || 0;
   }
@@ -326,7 +371,10 @@ export async function rangeInfo(record) {
     const size = await sourceSize(record);
     if (!(size > 0)) return null;
     return { size };
-  } catch {
+  } catch (error) {
+    // Swallowing this turned "the file has been deleted" into "read it whole",
+    // which is a much more expensive way of failing.
+    if (error instanceof SourceUnavailable) throw error;
     return null;
   }
 }

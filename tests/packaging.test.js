@@ -162,3 +162,138 @@ test("the splash hands over to the app theme", () => {
   const styles = read("android/app/src/main/res/values/styles.xml");
   assert.match(styles, /postSplashScreenTheme">@style\/AppTheme\.NoActionBar</);
 });
+
+// ── 1.8.3 ───────────────────────────────────────────────────────────────────
+
+const curl = read("src/curl.js");
+const css = read("src/style.css");
+const importers = read("src/importers.js");
+
+test("the page fold is solved, not integrated", () => {
+  // Explicit Euler with the old constants diverged; the closed form cannot.
+  assert.match(curl, /export function settleOffset/);
+  assert.match(curl, /Math\.exp\(-omega \* t\)/);
+  assert.ok(
+    !/vx \+= \(stiffness/.test(curl) && !/stiffness/.test(curl),
+    "the discrete spring integrator must be gone",
+  );
+  assert.match(curl, /clampVelocity/);
+});
+
+test("the fold canvas is placed for the direction it folds", () => {
+  assert.match(css, /#curlCanvas \{[^}]*left: 0;/s);
+  assert.ok(
+    !/:root\[data-theme="[a-z]+"\] #curlCanvas/.test(css),
+    "the per-theme CSS filters on the fold are replaced by a canvas filter",
+  );
+  assert.ok(!/#curlCanvas \{[^}]*right: 0;/s.test(css));
+  assert.match(main, /function startCurl\(/);
+  assert.match(main, /pageLeft: pageEl\?\.offsetLeft \|\| 0/);
+  assert.match(css, /\.book-viewport:not\(\.zoomed\) \{\s*overflow: hidden;/);
+});
+
+test("the fold is painted in the reader's own paper", () => {
+  assert.match(main, /function themeFilter\(\)/);
+  assert.match(main, /function themePaper\(\)/);
+  assert.match(main, /const filter = forCurl && canvasFilterSupport/);
+  assert.match(main, /ctx\.filter = "none";/);
+  // The composite's stamp has to notice a theme change.
+  assert.match(main, /@\$\{theme\}:/);
+});
+
+test("one worker per document, and only its own is terminated", () => {
+  assert.match(main, /function retireWorker\(worker\)/);
+  assert.match(main, /dyingWorker = pdfWorker/);
+  assert.ok(
+    !/if \(!settled\.ok\) \{\s*killWorker\(\);/s.test(main),
+    "a bounded teardown must not kill whichever worker is current",
+  );
+  assert.match(main, /pdfWorker = loaded\.worker \|\| null;/);
+  assert.match(main, /dyingReader\?\.abort\?\.\(\)/);
+});
+
+test("a cancelled render is not a stalled worker", () => {
+  assert.match(main, /function isCancellation\(error\)/);
+  assert.match(main, /RenderingCancelledException/);
+  assert.match(main, /if \(isCancellation\(rendered\.error\)\) return null;/);
+  assert.ok(
+    !/if \(!rendered\.ok\) \{[\s\S]{0,400}?throw new PdfStalled/.test(
+      /const rendered = await withTimeout\(renderTask\.promise, RENDER_TIMEOUT\);([\s\S]*?)\n  \}/.exec(
+        main,
+      )?.[1] || "",
+    ),
+  );
+});
+
+test("a failed open can never leave the veil up", () => {
+  // showHome owns the veil once it has bumped the token, and a stale open
+  // never touches it.
+  assert.match(main, /if \(token === openToken\) hideVeil\(\);\s*\}\s*(?=\n)/);
+  assert.ok(
+    !/if \(token !== openToken\) \{\s*\/\/ A stale open[\s\S]{0,300}?hideVeil\(\);/s.test(
+      main,
+    ),
+  );
+  const openBook =
+    /async function openBook\(b[\s\S]*?\n\}/.exec(main)?.[0] || "";
+  assert.ok(openBook.length > 0);
+  assert.equal(
+    (openBook.match(/hideVeil\(\)/g) || []).length,
+    2,
+    "openBook hides the veil on its own failure path and in its finally only",
+  );
+});
+
+test("eviction releases pages the cache drops", () => {
+  assert.match(main, /releaseEntry\(v\);\s*cache\.delete\(n\);/);
+  assert.match(main, /const n = parseInt\(String\(key\), 10\);/);
+  assert.match(
+    main,
+    /releaseCanvas\(item\.canvas\);\s*composites\.delete\(key\);/,
+  );
+});
+
+test("text and thumbnails cannot hang on a dead worker", () => {
+  assert.match(
+    main,
+    /await withTimeout\(\s*entry\.pdfPage\.getTextContent\(\{ includeMarkedContent: true \}\),\s*PAGE_TIMEOUT,/,
+  );
+  assert.match(main, /thumbRetries/);
+});
+
+test("the Android plugin tells a missing file from an unseekable one", () => {
+  assert.match(plugin, /"SOURCE_MISSING"/);
+  assert.match(plugin, /"SOURCE_PERMISSION"/);
+  assert.match(plugin, /catch \(java\.io\.FileNotFoundException/);
+  assert.match(sources, /function rangeError\(error\)/);
+  assert.match(sources, /code === "SOURCE_MISSING"/);
+  assert.match(
+    sources,
+    /if \(error instanceof SourceUnavailable\) throw error;/,
+  );
+});
+
+test("phone insets survive the media queries", () => {
+  assert.match(
+    css,
+    /@media \(max-width: 850px\)[\s\S]{0,400}?\.topbar \{[\s\S]{0,160}?height: calc\(65px \+ env\(safe-area-inset-top\)\);/,
+  );
+  assert.match(css, /height: calc\(61px \+ env\(safe-area-inset-top\)\);/);
+  assert.ok(
+    !/\.home \{\s*display: none;[\s\S]{0,200}?padding: calc\(14px \+ env\(safe-area-inset-top\)\)/s.test(
+      css,
+    ),
+    ".home sits below a top bar that already carries the inset",
+  );
+});
+
+test("the HTML importer survives a captioned image", () => {
+  assert.match(importers, /addText\(child\.getAttribute\("alt"\), "caption"\)/);
+  assert.match(importers, /const addText = \(value, kind = "body"\)/);
+  assert.match(importers, /let clean = raw;/);
+});
+
+test("CI runs the stability suite and caches Gradle", () => {
+  assert.match(workflow, /npm run test:stability/);
+  assert.match(workflow, /gradle\/actions\/setup-gradle@v4/);
+});

@@ -2,9 +2,21 @@
 
 A private, offline reading room for Android and the browser. PDF pages retain their source rendering; supported ebooks, text and comic archives are converted locally into page-based reading copies.
 
-> **1.8.2 is the build to install.** It is signed with the same key as every FlipVault Pro release, so it updates in place and keeps your library. The optional **FlipVault Preview** APK is a separate install with its own library and cannot update FlipVault Pro.
+> **1.8.3 is the build to install.** It is signed with the same key as every FlipVault Pro release, so it updates in place and keeps your library. The optional **FlipVault Preview** APK is a separate install with its own library and cannot update FlipVault Pro.
 
-## What is new in 1.8.2 — the cold-return release
+## What is new in 1.8.3 — the paper-physics release
+
+The fold is the reason this reader exists, and on a phone it was wrong in ways you could see. Each item was checked in the code before it was changed.
+
+- **The sheet no longer shakes itself apart.** The release used a spring stiff enough that, at 60 frames per second, its damping term overshot every single frame: the sheet's velocity flipped sign on each frame and the oscillation _grew_ (eigenvalue −1.074) until the 300 ms cap cut it off — and on a 32 ms hitch one frame threw the sheet 266% past its target and the next snapped it to −779%. It is now the exact solution of a critically damped spring, evaluated at the frame's own time: no integration, no stability limit, no overshoot from rest, and a flick's velocity is carried straight through. The sheet settles in about 190 ms.
+- **Backward folds are whole.** The fold canvas was pinned to the right edge of the book for both directions, so every right-to-left (and RTL) fold was drawn past the canvas and clipped. It is now placed from the page's own box — the half of the surface to the left for a forward fold, to the right for a backward one — and locked for the length of the fold so a rotation cannot stretch a sheet already in the air.
+- **Night themes no longer flash white.** Cream, mocha and slate had no filter on the fold at all, dark used a different one from the page, and the sheet's back was always painted `#fdfbf7`. The fold is now filtered while it is composited, its back is painted in the theme's own paper, and the per-theme CSS filters that inverted its shadows are gone.
+- **The crease behaves.** A near-vertical drag could swing the fold through 90° and read as a calendar page for a few frames; the crease is now confined to the half of the sheet it is peeling and its vertical travel is damped. A fast second swipe cancels the first sheet instead of fighting it for the same point, and a flick is measured at pointerup with a smoothed velocity instead of after an `await` that always made it read as zero.
+- **No stuck loader, no stolen workers.** A failed open could leave the full-screen veil over the shelf for ever, because the shelf it fell back to had already taken ownership of the token that lowers it. Each book now gets its own PDF.js worker, so a slow teardown can never terminate the worker a new book is reading through, and a cancelled render (a zoom, a fast turn) is no longer reported as a stalled worker.
+- **Memory actually comes back.** Evicted pages now release their canvases _and_ their decoded page data, fold composites are finally evicted by page (the key `"5:curl"` made the old distance check `NaN`, so they never were), text extraction and thumbnails have deadlines, the reference panel gives its bitmap back, and a study summary embeds half-size JPEGs instead of full-resolution PNG data URLs.
+- **Smaller things.** The reference panel no longer re-renders on every page turn or writes `localStorage` on every frame of a drag; backgrounds only rotate on launch (picking a tile with rotation on used to throw the choice away in the same frame); multi-file imports open the first book and shelve the rest; a re-link is confirmed from three windows instead of the whole file; the back button and shared files are wired before the first book can open; and the phone top bar keeps its notch inset.
+
+## What was new in 1.8.2 — the cold-return release
 
 Two failures recorded on a 4 GB Android phone after hours in the background, plus the memory work that makes the second one impossible.
 
