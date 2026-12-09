@@ -107,11 +107,19 @@ function documentBlocks(markup) {
       .trim();
     if (text) blocks.push({ text, kind });
   };
+  const addHeading = (node, level) => {
+    const text = String(node?.textContent || "")
+      .replace(/\s+/g, " ")
+      .trim();
+    // A heading knows how deep it is: h1 is a part, h3 a section inside it, and
+    // the contents panel reproduces that shape.
+    if (text) blocks.push({ text, kind: "heading", headingLevel: level });
+  };
   const walk = (node) => {
     for (const child of node.children || []) {
       const tag = child.tagName.toLowerCase();
-      if (["h1", "h2", "h3", "h4", "h5", "h6"].includes(tag))
-        add(child, "heading");
+      const heading = ["h1", "h2", "h3", "h4", "h5", "h6"].indexOf(tag);
+      if (heading >= 0) addHeading(child, heading);
       else if (
         [
           "p",
@@ -322,19 +330,52 @@ async function textPdf(title, blocks, metadata = {}) {
     drawParagraph(`By ${metadata.author}`, "caption");
     y -= 18;
   } else y -= 10;
+  const headingPages = new Map();
   for (let i = 0; i < blocks.length; i++) {
     const block = blocks[i];
     const kind = block.kind || "body";
     if (kind === "heading") y -= 10;
     drawParagraph(block.text, kind);
+    // The page the heading is actually printed on — recorded after it is drawn,
+    // because drawing it is what may start a new page: a contents entry that
+    // points at the start of the chapter's file is not a contents entry.
+    if (kind === "heading") headingPages.set(i, doc.getPageCount());
     y -= kind === "heading" ? 5 : 9;
     if (i > 0 && i % 80 === 0)
       await new Promise((resolve) => setTimeout(resolve, 0));
   }
+  // Headings become a nested contents tree, deepest level under its parent.
+  const toc = [];
+  const trail = [];
+  for (let i = 0; i < blocks.length; i += 1) {
+    const block = blocks[i];
+    if (block.kind !== "heading") continue;
+    const level = Math.max(
+      0,
+      Math.min(
+        5,
+        Number.isInteger(block.headingLevel) ? block.headingLevel : 0,
+      ),
+    );
+    const node = {
+      title: block.text.slice(0, 160),
+      page: headingPages.get(i) || 1,
+      children: [],
+    };
+    const depth = Math.min(level, trail.length);
+    trail.length = depth;
+    const parent = depth > 0 ? trail[depth - 1] : null;
+    if (parent) parent.children.push(node);
+    else toc.push(node);
+    trail[depth] = node;
+  }
   doc.setTitle(title);
   if (metadata.author) doc.setAuthor(metadata.author);
   doc.setSubject("Imported for offline reading in FlipVault Pro");
-  return new Uint8Array(await doc.save({ useObjectStreams: true }));
+  return {
+    bytes: new Uint8Array(await doc.save({ useObjectStreams: true })),
+    toc,
+  };
 }
 async function comicPdf(files, title) {
   if (!files.length)
@@ -488,10 +529,8 @@ async function importText(file, sourceData) {
           kind: "body",
         }))
         .filter((part) => part.text);
-  return {
-    data: await textPdf(safeTitle(file.name), blocks),
-    format: extensionOf(file.name),
-  };
+  const built = await textPdf(safeTitle(file.name), blocks);
+  return { data: built.bytes, toc: built.toc, format: extensionOf(file.name) };
 }
 async function importEpub(file, sourceData) {
   const { default: JSZip } = await import("jszip");
@@ -535,11 +574,8 @@ async function importEpub(file, sourceData) {
     blocks.push(...documentBlocks(await entry.async("text")));
     if (i % 8 === 7) await new Promise((resolve) => setTimeout(resolve, 0));
   }
-  return {
-    data: await textPdf(title, blocks, { author }),
-    title,
-    format: "epub",
-  };
+  const built = await textPdf(title, blocks, { author });
+  return { data: built.bytes, toc: built.toc, title, format: "epub" };
 }
 async function importMobi(file, sourceData) {
   const { initMobiFile } = await import("@lingo-reader/mobi-parser");
@@ -551,10 +587,16 @@ async function importMobi(file, sourceData) {
       if (processed?.html) blocks.push(...documentBlocks(processed.html));
     }
     const metadata = mobi.getMetadata();
-    return {
-      data: await textPdf(metadata.title || safeTitle(file.name), blocks, {
+    const built = await textPdf(
+      metadata.title || safeTitle(file.name),
+      blocks,
+      {
         author: metadata.author?.join(", "),
-      }),
+      },
+    );
+    return {
+      data: built.bytes,
+      toc: built.toc,
       title: metadata.title,
       format: extensionOf(file.name),
     };

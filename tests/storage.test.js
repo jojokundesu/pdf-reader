@@ -63,6 +63,19 @@ test("IndexedDB reading state and full vault round trip", async () => {
   await restoreVault(changed);
   assert.equal((await all("readingState"))[0].lastPage, 11);
 });
+test("a restored reading state may be a vertical strip", () => {
+  // 1.9 added a fourth layout: a backup that carries it must restore, and the
+  // three older values must keep restoring too.
+  for (const readingMode of ["auto", "single", "spread", "scroll"])
+    assert.equal(validateState({ ...state, readingMode }), true);
+  assert.throws(() => validateState({ ...state, readingMode: "infinite" }));
+  // A deliberate layout choice travels with the state, so the strip detector
+  // never overrules the reader on another device.
+  assert.equal(
+    validateState({ ...state, readingMode: "scroll", layoutChosen: true }),
+    true,
+  );
+});
 test("malformed or hostile backup data is rejected before writes", async () => {
   assert.throws(() =>
     validateState({
@@ -103,19 +116,30 @@ test("saved text highlights validate, and legacy stroke states still restore", (
   assert.throws(() =>
     validateState({
       ...highlights,
-      textHighlights: { 7: [{ ...highlights.textHighlights[7][0], color: "yellow" }] },
+      textHighlights: {
+        7: [{ ...highlights.textHighlights[7][0], color: "yellow" }],
+      },
     }),
   );
   assert.throws(() =>
     validateState({
       ...highlights,
-      textHighlights: { 7: [{ ...highlights.textHighlights[7][0], rects: [{ x: 0.9, y: 0, w: 4, h: 1 }] }] },
+      textHighlights: {
+        7: [
+          {
+            ...highlights.textHighlights[7][0],
+            rects: [{ x: 0.9, y: 0, w: 4, h: 1 }],
+          },
+        ],
+      },
     }),
   );
   assert.throws(() =>
     validateState({
       ...highlights,
-      textHighlights: { 7: [{ ...highlights.textHighlights[7][0], text: "x".repeat(5001) }] },
+      textHighlights: {
+        7: [{ ...highlights.textHighlights[7][0], text: "x".repeat(5001) }],
+      },
     }),
   );
 });

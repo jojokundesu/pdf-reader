@@ -2,9 +2,70 @@
 
 A private, offline reading room for Android and the browser. PDF pages retain their source rendering; supported ebooks, text and comic archives are converted locally into page-based reading copies.
 
-> **1.8.4 is the build to install.** It is signed with the same key as every FlipVault Pro release, so it updates in place and keeps your library. The optional **FlipVault Preview** APK is a separate install with its own library and cannot update FlipVault Pro.
+> **1.9.0 is the build to install.** It is signed with the same key as every FlipVault Pro release, so it updates in place and keeps your library. The optional **FlipVault Preview** APK is a separate install with its own library and cannot update FlipVault Pro.
 
-## What is new in 1.8.4 — the room-to-read release
+## What is new in 1.9.0 — the long-page release
+
+Every item below was reproduced against the shipped 1.8.4 code before it was changed.
+
+- **Strips and manhwa read downwards.** A book whose pages are tall and narrow — a webtoon, a
+  scan cut into strips — is detected on open (four pages sampled; a page at least 2.6× taller than
+  it is wide, or 60 % of them at least 2.1×) and opens as one continuous vertical strip:
+  **Vertical scroll** is in the layout menu and the choice is remembered per book. The strip is
+  virtualised — only the pages near the viewport hold a raster, and at most five are kept before the
+  far ones are released — so a 300-panel webtoon costs the same memory as a 20-page one. The page
+  number, the progress bar, the filmstrip thumbnail and the saved position all follow the middle of
+  what you are actually looking at, and themes, margin trimming, text, highlights, search, zoom and
+  picture preservation work inside it. The fold is switched off there, because a strip has no
+  borders to turn.
+- **A picture on a dark page keeps its colours.** Night and sepia themes used to invert the whole
+  page — photograph, figure and comic panel included. The reader now reads the page's own operator
+  list, follows the transform of every image it draws, and paints just those rectangles again,
+  unfiltered, in a layer above the themed raster and below highlights, search, text and selection.
+  Small marks under 24 × 24 px are left alone, anything covering most of the page is left alone
+  unless the file is a comic archive or the picture is genuinely colourful (a measured 10 % spread
+  between its channels), and the layer is crop-aware, so it lines up with a trimmed page. It is on by
+  default, works in the fold composite and the reference window too, and the switch —
+  **Preserve images in dark & tinted themes** — re-paints the page the moment it changes.
+- **The border turns the page, and the border is wider than it looks.** The outer strips of the
+  reading area are tap zones: a clean tap on the right goes forward, on the left goes back, and RTL
+  books reverse. A zone is not just the edge of the screen — it runs from the screen edge across the
+  whole margin and 38 px _into_ the paper, so a thumb that lands a little short of the sheet still
+  turns it (in the reading room that is 0–115 px of a 393 px phone, where before only 0–35 px, all of
+  it off the paper, counted). Zones never wake the chrome, never double-tap to zoom, and a drag that
+  starts there still peels the sheet like any other; a deliberate tap 40 px inside the page is still
+  a tap on the page. Two bugs behind the old behaviour went with it: the listener sat on the inset
+  stage, so the outermost strip of the screen never received a tap at all, and a fixed 80 ms window
+  after a turn swallowed the next border tap — the guard is now scoped to the press that made the
+  turn. **Tap borders to turn** in Settings turns the zones off and the choice is stored.
+- **A real table of contents.** The drawer was a flat list of whatever the file's own bookmarks
+  happened to be. It is a tree now — parts, sections, subsections — read from the outline with its
+  destinations resolved to the page you land on, and EPUB, HTML and MOBI imports get the same shape
+  from their `h1`–`h6` headings with the page each heading is actually printed on. The drawer opens
+  from the left with the cover, the file size, your progress, the page and the percentage; a
+  chevron expands a branch without jumping, tapping a row jumps and closes it, the branch you are
+  reading is already open, and the section you are in stays marked as you turn pages. Books with no
+  outline have no Contents button at all.
+- **The strip gets out of the way.** The thumbnail strip now has a real handle: a small tab showing
+  `31 / 148` and an up-chevron pulls it open, and collapsing it hands 54 px of height back to the
+  page on a phone, remembered across books and launches. In focus mode on a phone the page is edge to edge
+  again — the media-query padding that the last release's rule never reached is gone.
+- **The reference window at its smallest.** At 155 × 170 both grips and all three header controls
+  are still reachable: the panel has a compact mode under 245 px, the grips are 38 × 38, dragging one
+  no longer writes to `localStorage` on every frame, the panel re-centres itself when the window
+  shrinks, and a transparent canvas no longer grows a border.
+- **Trim page margins, from either door.** The theme menu's switch and the tools panel's button are
+  the same switch now. Trimming applies to composites, saved annotations and exported pages as well
+  as to the screen, a cropped page is rendered at a higher scale (within the same pixel budget), and
+  the ink box no longer refuses a page whose text runs to both edges.
+- **The fold behaves on a tall page.** The crease's vertical travel is bounded by the horizontal one
+  (`max(12 px, 0.85 × span)`, with the interior damped to 35 %), so a nearly vertical drag on a
+  webtoon page can no longer throw the corner across the sheet.
+- **Smaller things.** A linked book is re-opened by the handle it was imported with, an import that
+  times out destroys its task instead of leaking it, the default room's artwork is dimmed to 44 % by
+  default, and a reader who has chosen a background never has the default one handed back to them.
+
+## What was new in 1.8.4 — the room-to-read release
 
 Every item below was reproduced against the shipped 1.8.3 code before it was changed.
 

@@ -13,6 +13,7 @@ import { horizontalIntent, interiorFoldPoint, completeTurn } from "./gestures";
 import "./style.css";
 import {
   createIcons,
+  AlignJustify,
   ArrowUpRight,
   Ban,
   BookOpen,
@@ -24,8 +25,11 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
+  ChevronUp,
   ChevronsRight,
   CircleHelp,
+  Columns2,
+  Crop,
   Coffee,
   Contrast,
   Download,
@@ -39,6 +43,7 @@ import {
   GalleryHorizontalEnd,
   Highlighter,
   LibraryBig,
+  List,
   LockKeyhole,
   Maximize,
   Menu,
@@ -69,6 +74,7 @@ import {
   X,
 } from "lucide";
 const icons = {
+  AlignJustify,
   ArrowUpRight,
   Ban,
   BookOpen,
@@ -80,8 +86,11 @@ const icons = {
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
+  ChevronUp,
   ChevronsRight,
   CircleHelp,
+  Columns2,
+  Crop,
   Coffee,
   Contrast,
   Download,
@@ -95,6 +104,7 @@ const icons = {
   GalleryHorizontalEnd,
   Highlighter,
   LibraryBig,
+  List,
   LockKeyhole,
   Maximize,
   Menu,
@@ -293,7 +303,10 @@ let pdf,
   muted = false,
   filmstripCollapsed = false,
   trimMargins = false,
+  edgeTapTurn = true,
+  preserveImages = true,
   cropBoxes = new Map(),
+  imageRects = new Map(),
   cache = new Map(),
   thumbs = new Map(),
   textCache = new Map(),
@@ -322,21 +335,30 @@ let clipColor = "#b9c6ce",
   ready = false,
   gesture = null,
   holdTimer,
+  tocTree = [],
+  tocLoading = 0,
+  scrollObserver = null,
+  scrollLive = new Set(),
+  scrollSlots = new Map(),
+  scrollSyncFrame = 0,
   referencePage = 1;
 const app = $("#app");
 app.innerHTML = `
 <aside class="rail"><a class="brand" href="#" aria-label="FlipVault home">${icon("book-open")}</a><div class="rail-group">${btn("library", "library-big", "Your library")}${btn("reader", "book-open-text", "Reading room", "active")}${btn("clips", "paperclip", "Paperclips, notes & highlights")}${btn("search", "search", "Search this book")}</div><div class="rail-bottom">${btn("help", "circle-help", "Help & getting started")}<span class="avatar">Y</span></div></aside>
-<div class="shell"><header class="topbar hud"><button id="homeBrand" class="wordmark" aria-label="Go to my library">FlipVault <span>PRO</span></button><div class="breadcrumb"><button id="crumbHome" class="crumb-home">My library</button>${icon("chevron-right")}<strong id="bookTitle">Welcome</strong></div><div class="top-actions">${btn("focusSearch", "search", "Find in this book", "icon-btn top-icon")}${btn("clipsTop", "paperclip", "Paperclips, notes & highlights", "icon-btn top-icon")}${btn("focusTools", "sliders-horizontal", "Reader tools", "icon-btn top-icon")}${btn("exitFocus", "minimize", "Exit focus mode", "icon-btn top-icon")}<button id="vault" class="vault-pill">${icon("shield-check")}<span>Saved on device</span><b></b></button>${btn("import", "plus", "Import a book", "import-btn")}</div></header>
+<div class="shell"><header class="topbar hud"><button id="homeBrand" class="wordmark" aria-label="Go to my library">FlipVault <span>PRO</span></button>${btn("tocBtn", "list", "Table of contents", "icon-btn top-icon toc-btn")}<div class="breadcrumb"><button id="crumbHome" class="crumb-home">My library</button>${icon("chevron-right")}<strong id="bookTitle">Welcome</strong></div><div class="top-actions">${btn("focusSearch", "search", "Find in this book", "icon-btn top-icon")}${btn("clipsTop", "paperclip", "Paperclips, notes & highlights", "icon-btn top-icon")}${btn("focusTools", "sliders-horizontal", "Reader tools", "icon-btn top-icon")}${btn("exitFocus", "minimize", "Exit focus mode", "icon-btn top-icon")}<button id="vault" class="vault-pill">${icon("shield-check")}<span>Saved on device</span><b></b></button>${btn("import", "plus", "Import a book", "import-btn")}</div></header>
 <main><section id="home" class="home" aria-label="Your library"><div class="home-hero"><div><div class="eyebrow">YOUR READING ROOM</div><h1>A little less noise. A little more book.</h1><p class="home-sub">Everything you read and mark stays on this device.</p></div><div class="home-hero-actions"><button id="homeImport" class="primary home-import">${icon("plus")}<span>Add a book</span></button><button id="homeBackup" class="secondary home-backup">${icon("shield-check")}<span>Back up reading data</span></button></div></div><div id="homeContinue" class="home-continue" hidden></div><div class="home-head-row"><h2 class="home-title">Your books</h2><span id="homeCount" class="home-count"></span></div><div id="homeGrid" class="home-grid"></div></section>
 <div class="workspace-header hud"><div><div class="eyebrow">YOUR READING ROOM</div><h1>A little less noise. A little more book.</h1></div><button id="focus" class="subtle">${icon("maximize")}<span>Focus mode</span></button></div>
 <div class="reader-toolbar hud"><div class="toolbar-group"><button id="layout" class="text-btn">${icon("panels-top-left")}<span>Auto spread</span>${icon("chevron-down")}</button><span class="divider"></span><button id="theme" class="text-btn">${icon("sun")}<span>Original paper</span>${icon("chevron-down")}</button></div><div class="toolbar-group"><span class="tool-label">TOOLS</span>${btn("addClip", "paperclip", "Attach a paperclip")}</div></div>
-<section id="stage" class="stage" aria-label="Interactive book reader"><div class="stage-ambient"></div><div id="bookViewport" class="book-viewport"><div id="bookSurface" class="book-surface"><div id="leftPage" class="page left-page"><canvas id="leftPdf"></canvas><div id="leftHighlightLayer" class="text-highlight-layer" aria-hidden="true"></div><div id="leftSearchLayer" class="search-layer" aria-hidden="true"></div><div id="leftTextLayer" class="text-layer" aria-label="Selectable page text"></div><div id="leftSelectionLayer" class="selection-layer" aria-hidden="true"></div><div id="leftUI" class="page-ui"></div></div><div id="rightPage" class="page right-page"><canvas id="pdfCanvas"></canvas><div id="highlightLayer" class="text-highlight-layer"></div><div id="searchLayer" class="search-layer" aria-hidden="true"></div><div id="textLayer" class="text-layer" aria-label="Selectable page text"></div><div id="selectionLayer" class="selection-layer" aria-hidden="true"></div><div id="uiLayer" class="page-ui"></div></div><div id="edgeTabs" class="edge-tabs"></div><canvas id="curlCanvas"></canvas></div></div><div class="stage-caption hud"><span>${icon("move-horizontal")} Swipe to turn the page · press and hold a word to select it</span><span id="readingTime">A little time, well spent.</span></div></section>
-<footer class="bottom-panel hud"><div class="page-controls"><div class="progress-copy"><span id="progressLabel">YOUR PROGRESS</span><strong id="progressPercent">0%</strong></div><div class="pagination"><label class="page-input"><input id="pageInput" type="number" min="1" value="1" aria-label="Go to page"><span id="pageTotal">/ 12</span></label></div><div class="footer-actions">${btn("sound", "volume-2", "Toggle page sound")}${btn("filmToggle", "gallery-horizontal-end", "Toggle page thumbnails", "active")}${btn("export", "download", "Export & study summary")}</div></div><div id="filmstrip" class="filmstrip" aria-label="Page thumbnails"></div><div class="footer-note"><span>${icon("lock-keyhole")} Your books. Your notes. Only on your device.</span><span id="sessionLabel">MADE FOR SLOW READING</span></div></footer>
-</main></div><div id="loading" class="loading" hidden><span class="spinner"></span><span>Preparing your pages…</span></div><div id="drawerBackdrop" class="drawer-backdrop" hidden></div><aside id="drawer" class="drawer" hidden></aside><div id="popover" class="popover" hidden></div><section id="focusPanel" class="focus-tools-panel" aria-label="Reader tools" hidden></section><button id="resumeDialog" class="resume-popup" hidden>${icon("message-square")}<span>Resume dialog</span></button><button id="resumeDrawer" class="resume-popup resume-drawer" hidden>${icon("panel-right-open")}<span>Resume panel</span></button><button id="resumePopover" class="resume-popup resume-menu" hidden>${icon("menu")}<span>Resume menu</span></button><button id="resumeReference" class="resume-popup resume-reference" hidden>${icon("panels-left-bottom")}<span>Resume reference</span></button><div id="toast" class="toast" role="status" hidden></div><section id="readerSearch" class="reader-search" role="search" aria-label="Search this book" hidden><button id="closeSearch" class="search-close" aria-label="Close search">${icon("x")}</button><input id="searchInput" type="search" enterkeyhint="search" placeholder="Find in this document" aria-label="Find in this document" autocomplete="off"><span id="searchStatus" class="search-status" aria-live="polite">0 of 0</span><button id="previousSearchHit" aria-label="Previous match">${icon("chevron-left")}</button><button id="nextSearchHit" aria-label="Next match">${icon("chevron-right")}</button><button id="selectSearchHit" aria-label="Actions for current match" title="Select this match for copy, highlight or meaning" disabled>⋯</button></section><div id="selectionActions" class="selection-actions" role="toolbar" aria-label="Selected text actions" hidden><span id="selectionCount">Selected text</span><button id="copySelection">Copy</button><button id="highlightSelection">Highlight</button><button id="meaningSelection">Meaning</button><button id="translateSelection">Translate</button><button id="commentSelection">Comment</button><button id="moreSelection" aria-expanded="false">More</button><button id="clearSelection" aria-label="Dismiss selection actions">×</button></div><div id="selectionMenu" class="selection-menu" hidden><button id="selectAllSelection">Select all on page</button><button id="shareSelection">Share selection</button><div class="highlight-colors" role="group" aria-label="Highlight colour"></div></div><input id="pdfFile" type="file" accept=".pdf,.epub,.mobi,.azw,.azw3,.cbz,.cbr,.djvu,.djv,.txt,.html,.htm,application/pdf,application/epub+zip,text/plain,text/html" multiple hidden><input id="vaultFile" type="file" accept=".json,.flipvault,application/json" hidden><input id="artworkFile" type="file" accept="image/jpeg,image/png,image/webp" hidden><input id="artworkPdf" type="file" accept=".pdf,application/pdf" hidden><dialog id="dialog"></dialog><div id="reference" class="reference" hidden></div>`;
+<section id="stage" class="stage" aria-label="Interactive book reader"><div class="stage-ambient"></div><div id="bookViewport" class="book-viewport"><div id="bookSurface" class="book-surface"><div id="leftPage" class="page left-page"><canvas id="leftPdf"></canvas><canvas id="leftPreserve" class="image-preserve-layer" aria-hidden="true"></canvas><div id="leftHighlightLayer" class="text-highlight-layer" aria-hidden="true"></div><div id="leftSearchLayer" class="search-layer" aria-hidden="true"></div><div id="leftTextLayer" class="text-layer" aria-label="Selectable page text"></div><div id="leftSelectionLayer" class="selection-layer" aria-hidden="true"></div><div id="leftUI" class="page-ui"></div></div><div id="rightPage" class="page right-page"><canvas id="pdfCanvas"></canvas><canvas id="pdfPreserve" class="image-preserve-layer" aria-hidden="true"></canvas><div id="highlightLayer" class="text-highlight-layer"></div><div id="searchLayer" class="search-layer" aria-hidden="true"></div><div id="textLayer" class="text-layer" aria-label="Selectable page text"></div><div id="selectionLayer" class="selection-layer" aria-hidden="true"></div><div id="uiLayer" class="page-ui"></div></div><div id="edgeTabs" class="edge-tabs"></div><canvas id="curlCanvas"></canvas></div><div id="scrollStack" class="scroll-stack" hidden aria-label="Continuous pages"></div></div><div class="stage-caption hud"><span>${icon("move-horizontal")} Swipe to turn the page · press and hold a word to select it</span><span id="readingTime">A little time, well spent.</span></div></section>
+<footer class="bottom-panel hud"><button id="filmShutter" class="film-shutter" aria-label="Hide page thumbnails" aria-expanded="true"><span class="film-shutter-grip"></span><span class="film-shutter-down">${icon("chevron-down")}</span><span class="film-shutter-up">${icon("chevron-up")}</span><span class="film-shutter-label"></span></button><div class="page-controls"><div class="progress-copy"><span id="progressLabel">YOUR PROGRESS</span><strong id="progressPercent">0%</strong></div><div class="pagination"><label class="page-input"><input id="pageInput" type="number" min="1" value="1" aria-label="Go to page"><span id="pageTotal">/ 12</span></label></div><div class="footer-actions">${btn("sound", "volume-2", "Toggle page sound")}${btn("filmToggle", "gallery-horizontal-end", "Toggle page thumbnails", "active")}${btn("export", "download", "Export & study summary")}</div></div><div id="filmstrip" class="filmstrip" aria-label="Page thumbnails"></div><div class="footer-note"><span>${icon("lock-keyhole")} Your books. Your notes. Only on your device.</span><span id="sessionLabel">MADE FOR SLOW READING</span></div></footer>
+</main></div><div id="loading" class="loading" hidden><span class="spinner"></span><span>Preparing your pages…</span></div><div id="drawerBackdrop" class="drawer-backdrop" hidden></div><aside id="drawer" class="drawer" hidden></aside><aside id="tocDrawer" class="toc-drawer" aria-label="Table of contents" hidden></aside><div id="popover" class="popover" hidden></div><section id="focusPanel" class="focus-tools-panel" aria-label="Reader tools" hidden></section><button id="resumeDialog" class="resume-popup" hidden>${icon("message-square")}<span>Resume dialog</span></button><button id="resumeDrawer" class="resume-popup resume-drawer" hidden>${icon("panel-right-open")}<span>Resume panel</span></button><button id="resumePopover" class="resume-popup resume-menu" hidden>${icon("menu")}<span>Resume menu</span></button><button id="resumeReference" class="resume-popup resume-reference" hidden>${icon("panels-left-bottom")}<span>Resume reference</span></button><div id="toast" class="toast" role="status" hidden></div><section id="readerSearch" class="reader-search" role="search" aria-label="Search this book" hidden><button id="closeSearch" class="search-close" aria-label="Close search">${icon("x")}</button><input id="searchInput" type="search" enterkeyhint="search" placeholder="Find in this document" aria-label="Find in this document" autocomplete="off"><span id="searchStatus" class="search-status" aria-live="polite">0 of 0</span><button id="previousSearchHit" aria-label="Previous match">${icon("chevron-left")}</button><button id="nextSearchHit" aria-label="Next match">${icon("chevron-right")}</button><button id="selectSearchHit" aria-label="Actions for current match" title="Select this match for copy, highlight or meaning" disabled>⋯</button></section><div id="selectionActions" class="selection-actions" role="toolbar" aria-label="Selected text actions" hidden><span id="selectionCount">Selected text</span><button id="copySelection">Copy</button><button id="highlightSelection">Highlight</button><button id="meaningSelection">Meaning</button><button id="translateSelection">Translate</button><button id="commentSelection">Comment</button><button id="moreSelection" aria-expanded="false">More</button><button id="clearSelection" aria-label="Dismiss selection actions">×</button></div><div id="selectionMenu" class="selection-menu" hidden><button id="selectAllSelection">Select all on page</button><button id="shareSelection">Share selection</button><div class="highlight-colors" role="group" aria-label="Highlight colour"></div></div><input id="pdfFile" type="file" accept=".pdf,.epub,.mobi,.azw,.azw3,.cbz,.cbr,.djvu,.djv,.txt,.html,.htm,application/pdf,application/epub+zip,text/plain,text/html" multiple hidden><input id="vaultFile" type="file" accept=".json,.flipvault,application/json" hidden><input id="artworkFile" type="file" accept="image/jpeg,image/png,image/webp" hidden><input id="artworkPdf" type="file" accept=".pdf,application/pdf" hidden><dialog id="dialog"></dialog><div id="reference" class="reference" hidden></div>`;
 function refreshIcons() {
   createIcons({ icons, attrs: { "stroke-width": 1.65 } });
 }
 refreshIcons();
+// No book, no map: the Contents button is out of the way until one has an
+// outline of its own.
+updateTocButton();
 const curl = new PageCurl($("#curlCanvas"));
 function toast(text) {
   $("#toast").textContent = text;
@@ -506,17 +528,26 @@ async function importPDF(
       let doc = null,
         cover = null,
         pageCount = 0,
-        c = null;
+        c = null,
+        /** Kept so a document that never finishes opening can be thrown away:
+         *  the load task owns the worker's document, not just the promise. */
+        task = null;
       try {
-        const opened = await withTimeout(
-          pdfjs.getDocument({
-            ...pdfOptions,
-            data: buffer.slice(0),
-            worker,
-          }).promise,
-          OPEN_TIMEOUT,
-        );
-        if (!opened.ok) throw opened.error || new PdfStalled("reading a cover");
+        task = pdfjs.getDocument({
+          ...pdfOptions,
+          data: buffer.slice(0),
+          worker,
+        });
+        const opened = await withTimeout(task.promise, OPEN_TIMEOUT);
+        if (!opened.ok) {
+          // A load that timed out is still holding the file open in the worker.
+          try {
+            task.destroy?.().catch?.(() => {});
+          } catch {
+            /* already gone */
+          }
+          throw opened.error || new PdfStalled("reading a cover");
+        }
         doc = opened.value;
         const pageResult = await withTimeout(doc.getPage(1), PAGE_TIMEOUT);
         if (!pageResult.ok)
@@ -561,6 +592,10 @@ async function importPDF(
         importedAt: Date.now(),
         source: reference,
       };
+      // A converted book carries its headings as a table of contents; the
+      // reader falls back to it when the generated PDF has no outline.
+      if (Array.isArray(imported.toc) && imported.toc.length)
+        existing.toc = imported.toc;
       if (copyStored) existing.data = buffer;
       await sources.rememberSource(hash, reference, picked);
       await store.put("pdfFiles", existing);
@@ -902,6 +937,15 @@ function resetReaderRuntime() {
   textJobs = 0;
   renderToken += 1;
   searchToken += 1;
+  // A new book has a new map, and no stack from the previous one survives it.
+  tocTree = [];
+  tocExpanded = new Set();
+  tocLoading += 1;
+  updateTocButton();
+  destroyScrollStack();
+  preserveQueue.clear();
+  clearTimeout(preserveTimer);
+  preserveTimer = 0;
 }
 
 /** Free every page bitmap, and the decoded page data behind it. */
@@ -910,6 +954,8 @@ function clearPageCache() {
   cache.clear();
   // A crop belongs to a raster and to the size it was measured at.
   cropBoxes.clear();
+  // Detected picture rectangles are cached per page proxy for the same reason.
+  imageRects.clear();
 }
 
 /**
@@ -1039,6 +1085,11 @@ async function openBook(b, { atPage = 0, heal = false } = {}) {
       : Math.max(1, Math.min(pdf.numPages, state.lastPage));
     zoom = state.zoomLevel || 1;
     mode = state.readingMode || "auto";
+    // A phone cannot show two pages, and a webtoon cannot be folded: on the
+    // first open of a book whose pages are all taller than the screen, the
+    // strip layout is chosen for the reader. A book they placed themselves is
+    // never overruled (layoutChosen).
+    await autoDetectStrip();
     theme = state.theme || "original";
     rtl = !!state.rtl;
     baseSeconds = state.totalReadingTimeSeconds || 0;
@@ -1065,6 +1116,9 @@ async function openBook(b, { atPage = 0, heal = false } = {}) {
     setFilmstripCollapsed(filmstripCollapsed, { persist: false });
     await render();
     buildFilm();
+    // The contents panel is read from the file's own outline; it is not needed
+    // to read the first page, so it must never hold the book up.
+    loadOutline().catch(() => {});
     // The book is readable the moment its pages and thumbnails exist; the
     // state write that follows must not keep keyboard and touch input locked.
     ready = true;
@@ -1288,9 +1342,17 @@ function fitSize(n = page, aspectOverride = 0) {
   // In focus mode the toolbar and the thumbnail rail float above the page, so
   // the paper may use the whole stage. Only the glass margins (and, on wide
   // screens, the side rail) still take room away from the text column.
-  // A shut shutter leaves only the page controls along the bottom edge, so the
-  // paper may run almost to the foot of the screen.
-  const reserveY = focused && compact ? 8 : filmstripCollapsed ? 26 : 78;
+  // A shut shutter leaves only its handle and the page controls along the
+  // bottom edge, so the paper may run almost to the foot of the screen; an open
+  // dock is ~84 px tall and the page must not disappear underneath it.
+  const reserveY =
+    focused && compact
+      ? filmstripCollapsed
+        ? 30
+        : 84
+      : filmstripCollapsed
+        ? 26
+        : 78;
   // Edge to edge in focus mode: no rail, no toolbar gutter, nothing to reserve.
   const reserveX = focused ? 0 : compact ? 38 : 170;
   const trim = cropFor(n);
@@ -1368,8 +1430,12 @@ async function getPageCanvas(n, scaleBoost = zoom) {
     // is most of the free RAM such a device has.
     const pixelBudget =
       memory <= 2 ? 6_000_000 : memory <= 4 ? 8_000_000 : 16_000_000;
+    // Trimmed margins leave only the ink on screen, so the raster behind it has
+    // to be sharper by roughly 1/crop-height for the type to stay crisp.
+    const cropNow = cropFor(n);
+    const sharp = cropNow ? Math.min(2.4, 1 / Math.max(0.34, cropNow.h)) : 1;
     const scale = Math.min(
-      (target * size.h) / v.height,
+      (target * size.h * sharp) / v.height,
       Math.sqrt(pixelBudget / (v.width * v.height)),
       4600 / Math.max(v.width, v.height),
     );
@@ -1424,10 +1490,12 @@ async function getPageCanvas(n, scaleBoost = zoom) {
         releaseEntry(entry);
         return cachedEntry;
       }
-    } else if (n !== page) {
+    } else if (n !== page && !isScrollMode()) {
       // Rendered for a preload and kept nowhere: the caller draws this canvas
       // once, so the worker's decoded copy goes with it. The canvas itself is
-      // untouched — it is still on its way to the screen.
+      // untouched — it is still on its way to the screen. A page in the scroll
+      // stack *does* stay: its slot owns the raster until it is evicted, and
+      // releasing the proxy here would make its slot re-fetch on every pass.
       try {
         p.cleanup?.();
       } catch {
@@ -1451,8 +1519,14 @@ function isCancellation(error) {
     /cancell?ed/i.test(String(error?.message || error))
   );
 }
-function drawClips(ctx, n, w, h) {
+function drawClips(ctx, n, w, h, crop = null) {
   for (const c of state.paperclips.filter((c) => c.page === n)) {
+    // A clipped page keeps its clip on the paper the reader can see.
+    if (crop) {
+      if (c.edge === "top" && crop.y > 0.02) continue;
+      if (c.edge === "bottom" && crop.y + crop.h < 0.98) continue;
+      if (c.edge === "right" && crop.x + crop.w < 0.98) continue;
+    }
     const x = c.edge === "right" ? w - 13 : c.position * w,
       y = c.edge === "top" ? 5 : c.edge === "bottom" ? h - 48 : c.position * h;
     ctx.save();
@@ -1481,13 +1555,15 @@ function drawClips(ctx, n, w, h) {
     ctx.restore();
   }
 }
-function drawTextHighlights(ctx, n, w, h) {
+function drawTextHighlights(ctx, n, w, h, crop = null) {
   for (const item of state?.textHighlights?.[n] || []) {
     ctx.save();
     ctx.globalAlpha = 0.42;
     ctx.fillStyle = item.color;
-    for (const rect of item.rects || [])
-      ctx.fillRect(rect.x * w, rect.y * h, rect.w * w, rect.h * h);
+    for (const rect of item.rects || []) {
+      const r = crop ? cropRect(rect, crop) : rect;
+      ctx.fillRect(r.x * w, r.y * h, r.w * w, r.h * h);
+    }
     ctx.restore();
   }
 }
@@ -1512,10 +1588,11 @@ function dropComposites() {
  * composite is drawn, so the sheet and the page it lifts from always match.
  */
 function themeFilter() {
-  if (theme === "dark") {
-    if (document.body.classList.contains("preserve-images")) return "none";
-    return "invert(1) hue-rotate(180deg)";
-  }
+  // Preserving pictures is a per-image decision now (see preservedRects): the
+  // paper is always themed, and the pictures are drawn back on top of it in
+  // their own colours. Blanking the filter here was what turned "preserve
+  // images" into "give up on the theme".
+  if (theme === "dark") return "invert(1) hue-rotate(180deg)";
   if (theme === "cream")
     return "invert(0.92) sepia(0.65) saturate(1.35) hue-rotate(-12deg) brightness(1.04) contrast(0.98)";
   if (theme === "mocha")
@@ -1563,7 +1640,11 @@ function annotationStamp(n) {
     .map(
       (c) => `${c.id}:${c.edge}:${c.color}:${Math.round(c.position * 1000)}`,
     );
-  return `${marks.join("|")}#${clips.join("|")}@${theme}:${document.body.classList.contains("preserve-images") ? "img" : "flat"}`;
+  const crop = cropFor(n);
+  const trim = crop
+    ? `trim:${crop.x.toFixed(3)},${crop.y.toFixed(3)},${crop.w.toFixed(3)},${crop.h.toFixed(3)}`
+    : "full";
+  return `${marks.join("|")}#${clips.join("|")}@${theme}:${preserveImages ? "img" : "flat"}:${trim}`;
 }
 async function composite(n, { curl: forCurl = false } = {}) {
   const e = await getPageCanvas(n);
@@ -1576,21 +1657,45 @@ async function composite(n, { curl: forCurl = false } = {}) {
   const key = forCurl ? `${n}:curl` : n;
   const hit = composites.get(key);
   if (hit && hit.source === e.canvas && hit.stamp === stamp) return hit.canvas;
-  const edge = Math.max(e.canvas.width, e.canvas.height);
+  const crop = rememberCrop(n, e);
+  const srcX = crop ? crop.x * e.canvas.width : 0,
+    srcY = crop ? crop.y * e.canvas.height : 0,
+    srcW = crop ? crop.w * e.canvas.width : e.canvas.width,
+    srcH = crop ? crop.h * e.canvas.height : e.canvas.height;
+  const edge = Math.max(srcW, srcH);
   const scale = forCurl && edge > CURL_MAX_EDGE ? CURL_MAX_EDGE / edge : 1;
   const c = document.createElement("canvas");
-  c.width = Math.max(1, Math.round(e.canvas.width * scale));
-  c.height = Math.max(1, Math.round(e.canvas.height * scale));
+  c.width = Math.max(1, Math.round(srcW * scale));
+  c.height = Math.max(1, Math.round(srcH * scale));
   const ctx = c.getContext("2d");
   ctx.imageSmoothingQuality = "medium";
   const filter = forCurl && canvasFilterSupport ? themeFilter() : "none";
   if (filter !== "none") ctx.filter = filter;
-  ctx.drawImage(e.canvas, 0, 0, c.width, c.height);
+  ctx.drawImage(e.canvas, srcX, srcY, srcW, srcH, 0, 0, c.width, c.height);
   // Highlights are drawn the way the reader sees them: the page's text layer
   // and highlights are siblings of the canvas on screen, never filtered.
   ctx.filter = "none";
-  drawTextHighlights(ctx, n, c.width, c.height);
-  drawClips(ctx, n, c.width, c.height);
+  drawTextHighlights(ctx, n, c.width, c.height, crop);
+  drawClips(ctx, n, c.width, c.height, crop);
+  // Trimmed margins take the pictures with them, so the sheet in the air shows
+  // exactly the crop the reader is looking at.
+  if (crop) {
+    for (const rect of await preservedRects(n, e)) {
+      const r = cropRect(rect, crop);
+      if (r.x > 1 || r.y > 1 || r.x + r.w < 0 || r.y + r.h < 0) continue;
+      ctx.drawImage(
+        e.canvas,
+        rect.x * e.canvas.width,
+        rect.y * e.canvas.height,
+        rect.w * e.canvas.width,
+        rect.h * e.canvas.height,
+        r.x * c.width,
+        r.y * c.height,
+        r.w * c.width,
+        r.h * c.height,
+      );
+    }
+  }
   const previous = composites.get(key);
   if (previous) releaseCanvas(previous.canvas);
   composites.set(key, { source: e.canvas, canvas: c, stamp });
@@ -2389,7 +2494,9 @@ async function render() {
   // opening a book, and paintPages() drops it the instant a canvas is on
   // screen — text extraction no longer keeps the reader dimmed.
   try {
-    await paintPages(token);
+    updateReaderModeChrome();
+    if (isScrollMode()) await renderScroll(token);
+    else await paintPages(token);
   } catch (error) {
     if (token === renderToken) fail(error);
   }
@@ -2409,6 +2516,9 @@ async function paintPages(token) {
   $("#bookSurface").style.setProperty("--zoom", zoom);
   $("#bookViewport").classList.toggle("zoomed", zoom > 1);
   paintEntry($("#pdfCanvas"), entry, crop);
+  // Pictures keep their own colours on top of the themed paper (1.2). The
+  // page's own operator list is read after the turn has settled.
+  schedulePreserveLayer($("#pdfPreserve"), page, entry, crop);
   $("#rightPage").dataset.page = page;
   // The page is readable from this line on, so nothing below may keep a veil up.
   hideVeil();
@@ -2423,6 +2533,12 @@ async function paintPages(token) {
     const left = await getPageCanvas(leftNum);
     if (!left || token !== renderToken) return;
     paintEntry($("#leftPdf"), left, rememberCrop(leftNum, left));
+    schedulePreserveLayer(
+      $("#leftPreserve"),
+      leftNum,
+      left,
+      rememberCrop(leftNum, left),
+    );
     renderPageClips($("#leftUI"), leftNum);
     renderTextLayer(leftNum, left, $("#leftTextLayer")).catch(() => {});
     $("#leftPage").dataset.page = leftNum;
@@ -2432,12 +2548,7 @@ async function paintPages(token) {
   $("#pageInput").value = page;
   $("#progressPercent").textContent =
     Math.round((page / pdf.numPages) * 100) + "%";
-  $("#layout span").textContent =
-    mode === "auto"
-      ? "Auto spread"
-      : mode === "spread"
-        ? "Book spread"
-        : "Single page";
+  $("#layout span").textContent = layoutLabel();
   $$(".thumb").forEach((el) =>
     el.classList.toggle("selected", +el.dataset.page === page),
   );
@@ -2458,6 +2569,7 @@ async function paintPages(token) {
       composites.delete(key);
     }
   }
+  updateTocActive();
   renderHighlightOverlays();
   paintSearchOverlay();
   if (selectionRange) paintSelection();
@@ -2496,6 +2608,15 @@ async function go(n, animate = false, playSound = true) {
   // A jump that is not a fold (a page number, a search hit, the filmstrip) must
   // not leave a sheet from the previous turn in the air.
   if (curl.running) curl.cancel();
+  if (isScrollMode()) {
+    // In a continuous strip there is no page to turn to: the reader is scrolled
+    // to the slot that already holds it.
+    await render();
+    scrollToSlot(n, animate);
+    if (playSound && pdf === activePdf && page === n) pageAudio.play();
+    centerFilmOnPage("smooth");
+    return;
+  }
   await render();
   if (playSound && pdf === activePdf && page === n) pageAudio.play();
   centerFilmOnPage("smooth");
@@ -2771,6 +2892,20 @@ function setFilmstripCollapsed(collapsed, { persist = true } = {}) {
     "aria-pressed",
     String(!filmstripCollapsed),
   );
+  // The handle says which way it will move: a pill to shut the dock, a tab with
+  // the page number to pull it back up.
+  const shutter = $("#filmShutter");
+  if (shutter) {
+    shutter.setAttribute("aria-expanded", String(!filmstripCollapsed));
+    shutter.setAttribute(
+      "aria-label",
+      filmstripCollapsed ? "Show page thumbnails" : "Hide page thumbnails",
+    );
+    const label = shutter.querySelector(".film-shutter-label");
+    if (label)
+      label.textContent =
+        filmstripCollapsed && pdf ? `${page} / ${pdf.numPages}` : "";
+  }
   if (persist)
     store
       .put("settings", filmstripCollapsed, "filmstripCollapsed")
@@ -2792,6 +2927,39 @@ async function setTrimMargins(on) {
   }
 }
 /** Re-measure after the shutter moves: the page it reveals is a new size. */
+function wireShutter() {
+  const shutter = $("#filmShutter");
+  if (!shutter) return;
+  shutter.addEventListener("click", () => {
+    setFilmstripCollapsed(!filmstripCollapsed);
+    refitAfterShutter();
+  });
+  // A finger on the handle may also pull it: down to shut, up to open. The
+  // dock must not start a page drag underneath it.
+  let pull = null;
+  shutter.addEventListener("pointerdown", (e) => {
+    e.stopPropagation();
+    pull = { id: e.pointerId, y: e.clientY, at: Date.now(), moved: false };
+  });
+  shutter.addEventListener("pointermove", (e) => {
+    if (!pull || e.pointerId !== pull.id) return;
+    if (Math.abs(e.clientY - pull.y) > 10) pull.moved = true;
+  });
+  shutter.addEventListener("pointerup", (e) => {
+    const press = pull;
+    pull = null;
+    if (!press || press.id !== e.pointerId || !press.moved) return;
+    const dy = e.clientY - press.y;
+    if (Math.abs(dy) < 24) return;
+    const shut = dy > 0;
+    if (shut === filmstripCollapsed) return;
+    setFilmstripCollapsed(shut);
+    refitAfterShutter();
+  });
+  shutter.addEventListener("pointercancel", () => {
+    pull = null;
+  });
+}
 function refitAfterShutter() {
   clearPageCache();
   dropComposites();
@@ -3172,7 +3340,9 @@ async function showHome() {
   document.body.classList.add("at-home");
   document.body.classList.remove("focus-mode", "focus-filmstrip");
   clearSelection();
+  closeToc();
   closeReaderTools();
+  updateTocButton();
   $("#reference").hidden = true;
   $("#resumeReference").hidden = true;
   $("#bookTitle").textContent = "Welcome";
@@ -3486,6 +3656,9 @@ function applyTheme() {
   document.documentElement.dataset.theme = theme;
   const label = $("#theme span");
   if (label) label.textContent = themeLabel();
+  // A page that is already on screen keeps its own raster; only the picture
+  // layer has to be redrawn for the new theme.
+  refreshPreserve();
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta && ["cream", "mocha", "slate", "dark"].includes(theme)) {
     const tint = {
@@ -3517,7 +3690,7 @@ function showThemes() {
       )
       .join(
         "",
-      )}</div><button id="openBackgrounds" class="menu-item">${icon("image")}Background images…</button><label class="menu-item small"><input id="preserveImages" type="checkbox" ${document.body.classList.contains("preserve-images") ? "checked" : ""}> Preserve images in dark mode</label><label class="menu-item small"><input id="trimMargins" type="checkbox" ${trimMargins ? "checked" : ""}> Trim page margins</label>`,
+      )}</div><button id="openBackgrounds" class="menu-item">${icon("image")}Background images…</button><label class="menu-item small"><input id="preserveImages" type="checkbox" ${preserveImages ? "checked" : ""}> Preserve images in dark &amp; tinted themes</label><label class="menu-item small"><input id="trimMargins" type="checkbox" ${trimMargins ? "checked" : ""}> Trim page margins</label>`,
   );
   $$("[data-theme]")
     .filter((el) => el.tagName === "BUTTON")
@@ -3548,12 +3721,16 @@ function showThemes() {
     $("#popover").hidden = true;
   });
   $("#preserveImages").onchange = run(async (e) => {
-    document.body.classList.toggle("preserve-images", e.target.checked);
-    await store.put("settings", e.target.checked, "preserveImages");
-    if (e.target.checked)
-      toast(
-        "Image preservation keeps original page colors on AMOLED surroundings.",
-      );
+    preserveImages = e.target.checked;
+    document.body.classList.toggle("preserve-images", preserveImages);
+    await store.put("settings", preserveImages, "preserveImages");
+    // The switch has to show what it did, now: the page is already on screen.
+    await render();
+    toast(
+      preserveImages
+        ? "Pictures keep their own colours; the page keeps its theme."
+        : "The theme now colours pictures along with the page.",
+    );
   });
 }
 // --- reader artwork -----------------------------------------------------
@@ -3590,7 +3767,7 @@ function applyArtwork({ pin = false } = {}) {
       ? "on"
       : "off";
   }
-  root.style.setProperty("--art-dim", String(artwork.dim ?? 0.62));
+  root.style.setProperty("--art-dim", String(artwork.dim ?? 0.44));
 }
 
 // A new rotation is drawn once per launch and whenever the app comes back to
@@ -3604,6 +3781,9 @@ function rotateArtwork() {
 }
 
 async function saveArtwork({ pin = true } = {}) {
+  // Anything the reader picks, uploads or clears is a decision of theirs: the
+  // default room is never handed back to them again.
+  artwork.userCustomized = true;
   await store.put("settings", artwork, "backgroundLibrary");
   // A reader-driven change shows what the reader asked for; only launching the
   // app (or coming back to it) draws a different picture from the rotation.
@@ -3641,8 +3821,8 @@ function showBackgrounds(target = "reader") {
     <span class="menu-label">ADVANCED</span>
     <label class="menu-item small"><input id="artworkRotate" type="checkbox" ${artwork.rotate ? "checked" : ""}> Change the background every time I open the app</label>
     <p class="background-note">Leave this off to keep the picture you picked. With it on, the app draws a different one from the list above each time it starts.</p>
-    <label class="field-label" for="artworkDim">DIM THE ARTWORK · ${Math.round((artwork.dim ?? 0.62) * 100)}%</label>
-    <input id="artworkDim" class="full-input" type="range" min="0" max="90" step="5" value="${Math.round((artwork.dim ?? 0.62) * 100)}">
+    <label class="field-label" for="artworkDim">DIM THE ARTWORK · ${Math.round((artwork.dim ?? 0.44) * 100)}%</label>
+    <input id="artworkDim" class="full-input" type="range" min="0" max="90" step="5" value="${Math.round((artwork.dim ?? 0.44) * 100)}">
     <p class="background-note">JPG, PNG and WebP work. Images stay on this device.</p>`;
   const d = dialog(
     "Backgrounds",
@@ -3841,6 +4021,7 @@ function showLayout() {
       ["auto", "smartphone", "Automatic"],
       ["single", "file", "Single page"],
       ["spread", "book-open", "Book spread"],
+      ["scroll", "align-justify", "Vertical scroll"],
     ]
       .map(
         ([m, i, t]) =>
@@ -3853,10 +4034,15 @@ function showLayout() {
   $$("[data-mode]").forEach(
     (el) =>
       (el.onclick = run(async () => {
+        // A deliberate choice is final: the strip detector never overrules it.
         mode = el.dataset.mode;
+        if (state) state.layoutChosen = true;
         clearPageCache();
         $("#popover").hidden = true;
         await render();
+        scheduleSave();
+        if (mode === "scroll")
+          toast("Vertical scroll enabled. Change anytime in Layout.");
       })),
   );
   $("#rtlToggle").onchange = (e) => {
@@ -4115,11 +4301,19 @@ function showExport() {
   };
 }
 function referenceBox() {
+  // Opens in the middle of the screen, not in a corner: the last saved geometry
+  // is only a preference, and a window that reopens half off the edge is worse
+  // than one that opens where the reader is looking.
+  const width = Math.min(300, Math.max(REFERENCE_MIN.width, innerWidth - 24));
+  const height = Math.min(
+    360,
+    Math.max(REFERENCE_MIN.height, innerHeight - 140),
+  );
   const fallback = {
-    left: Math.max(12, innerWidth - 320),
-    top: Math.max(72, innerHeight - 430),
-    width: Math.min(300, innerWidth - 24),
-    height: Math.min(360, innerHeight - 140),
+    width,
+    height,
+    left: Math.max(8, Math.round((innerWidth - width) / 2)),
+    top: Math.max(64, Math.round(innerHeight * 0.12)),
   };
   try {
     const saved = JSON.parse(localStorage.getItem("flipvault.referenceBox"));
@@ -4154,6 +4348,10 @@ function clampReference(box) {
 function applyReferenceBox(box, { persist = true } = {}) {
   const panel = $("#reference"),
     safe = clampReference(box);
+  // Below 245 px the header has to stack: the title, the page box and three
+  // buttons do not fit on one line, and the buttons used to be pushed outside
+  // the panel where nothing could reach them.
+  panel.classList.toggle("reference-compact", safe.width < 245);
   panel.style.left = `${safe.left}px`;
   panel.style.top = `${safe.top}px`;
   panel.style.width = `${safe.width}px`;
@@ -4194,6 +4392,11 @@ function fitReferenceCanvas() {
   const scale = Math.min(boxW / source.w, boxH / source.h, 4);
   c.style.width = `${Math.max(1, Math.round(source.w * scale))}px`;
   c.style.height = `${Math.max(1, Math.round(source.h * scale))}px`;
+  const preserve = $("#referencePreserve");
+  if (preserve) {
+    preserve.style.width = c.style.width;
+    preserve.style.height = c.style.height;
+  }
 }
 
 async function showReference(n) {
@@ -4203,12 +4406,17 @@ async function showReference(n) {
   if (!entry) return;
   const panel = $("#reference");
   panel.hidden = false;
-  panel.innerHTML = `<div class="reference-head" id="referenceHead" title="Drag to move"><span class="reference-grip">${icon("panels-left-bottom")}</span><strong>Keep in view</strong><div class="reference-nav"><button id="refPrev" class="icon-btn" aria-label="Previous reference page">${icon("chevron-left")}</button><input id="refInput" aria-label="Reference page" type="number" min="1" max="${pdf.numPages}" value="${referencePage}"><button id="refNext" class="icon-btn" aria-label="Next reference page">${icon("chevron-right")}</button></div><button id="minimizeReference" class="icon-btn" aria-label="Minimize reference">${icon("minus")}</button><button id="closeReference" class="icon-btn reference-close" aria-label="Close reference view">${icon("x")}</button></div><div class="reference-body"><canvas id="referenceCanvas"></canvas></div><div id="referenceResize" class="reference-resize" role="separator" aria-label="Resize reference view"></div>`;
+  panel.innerHTML = `<div class="reference-head" id="referenceHead" title="Drag to move"><span class="reference-grip">${icon("panels-left-bottom")}</span><strong>Keep in view</strong><div class="reference-nav"><button id="refPrev" class="icon-btn" aria-label="Previous reference page">${icon("chevron-left")}</button><input id="refInput" aria-label="Reference page" type="number" min="1" max="${pdf.numPages}" value="${referencePage}"><button id="refNext" class="icon-btn" aria-label="Next reference page">${icon("chevron-right")}</button></div><button id="minimizeReference" class="icon-btn" aria-label="Minimize reference">${icon("minus")}</button><button id="closeReference" class="icon-btn reference-close" aria-label="Close reference view">${icon("x")}</button></div><div class="reference-body"><canvas id="referenceCanvas"></canvas><canvas id="referencePreserve" class="image-preserve-layer" aria-hidden="true"></canvas></div><div id="referenceResize" class="reference-resize" role="separator" aria-label="Resize reference view"></div><div id="referenceResizeLeft" class="reference-resize reference-resize-left" role="separator" aria-label="Resize reference view from the left"></div>`;
   applyReferenceBox(referenceBox());
   const c = $("#referenceCanvas");
   c.width = entry.canvas.width;
   c.height = entry.canvas.height;
   c.getContext("2d").drawImage(entry.canvas, 0, 0);
+  // The reference panel is a second reader: the page under it is themed, so
+  // the pictures on it must keep their colours here too (1.2).
+  paintPreserveLayer($("#referencePreserve"), referencePage, entry, null).catch(
+    () => {},
+  );
   fitReferenceCanvas();
   // A reference page is usually far from the page being read, so the cache
   // never kept it: hand its bitmap and its decoded page straight back.
@@ -4231,6 +4439,7 @@ async function showReference(n) {
   const head = $("#referenceHead");
   head.addEventListener("pointerdown", (event) => {
     if (event.target.closest("button,input")) return;
+    event.stopPropagation();
     const box = panel.getBoundingClientRect();
     const start = {
       x: event.clientX,
@@ -4241,6 +4450,7 @@ async function showReference(n) {
     head.setPointerCapture(event.pointerId);
     let last = null;
     const move = (e) => {
+      if (e.pointerId !== event.pointerId) return;
       last = applyReferenceBox(
         {
           ...referenceBox(),
@@ -4252,7 +4462,8 @@ async function showReference(n) {
         { persist: false },
       );
     };
-    const up = () => {
+    const up = (e) => {
+      if (e && e.pointerId !== event.pointerId) return;
       head.removeEventListener("pointermove", move);
       head.removeEventListener("pointerup", up);
       head.removeEventListener("pointercancel", up);
@@ -4274,7 +4485,10 @@ async function showReference(n) {
 
   const grip = $("#referenceResize");
   grip.addEventListener("pointerdown", (event) => {
+    // A drag on a grip is the window's, never the page's: without this the
+    // pointerdown ran the reading gestures and the drag turned a page.
     event.preventDefault();
+    event.stopPropagation();
     const box = panel.getBoundingClientRect();
     const start = {
       x: event.clientX,
@@ -4285,6 +4499,7 @@ async function showReference(n) {
     grip.setPointerCapture(event.pointerId);
     let last = null;
     const move = (e) => {
+      if (e.pointerId !== event.pointerId) return;
       last = applyReferenceBox(
         {
           left: panel.offsetLeft,
@@ -4295,7 +4510,8 @@ async function showReference(n) {
         { persist: false },
       );
     };
-    const up = () => {
+    const up = (e) => {
+      if (e && e.pointerId !== event.pointerId) return;
       grip.removeEventListener("pointermove", move);
       grip.removeEventListener("pointerup", up);
       grip.removeEventListener("pointercancel", up);
@@ -4305,6 +4521,50 @@ async function showReference(n) {
     grip.addEventListener("pointermove", move);
     grip.addEventListener("pointerup", up);
     grip.addEventListener("pointercancel", up);
+  });
+
+  // The left grip grows the window towards the left edge while its right edge
+  // stays put, so a reader who shrank it into a corner can still widen it.
+  const leftGrip = $("#referenceResizeLeft");
+  leftGrip?.addEventListener("pointerdown", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const box = panel.getBoundingClientRect();
+    const start = {
+      x: event.clientX,
+      right: box.left + box.width,
+      top: box.top,
+      width: box.width,
+      height: box.height,
+    };
+    leftGrip.setPointerCapture(event.pointerId);
+    let last = null;
+    const move = (e) => {
+      if (e.pointerId !== event.pointerId) return;
+      const width = Math.min(
+        start.right - 8,
+        start.width + (start.x - e.clientX),
+      );
+      last = applyReferenceBox(
+        {
+          left: start.right - width,
+          top: start.top,
+          width,
+          height: start.height + (e.clientY - start.y),
+        },
+        { persist: false },
+      );
+    };
+    const up = (e) => {
+      if (e && e.pointerId !== event.pointerId) return;
+      leftGrip.removeEventListener("pointermove", move);
+      leftGrip.removeEventListener("pointerup", up);
+      leftGrip.removeEventListener("pointercancel", up);
+      if (last) applyReferenceBox(last);
+    };
+    leftGrip.addEventListener("pointermove", move);
+    leftGrip.addEventListener("pointerup", up);
+    leftGrip.addEventListener("pointercancel", up);
   });
   refreshIcons();
 }
@@ -4339,6 +4599,7 @@ function dismissTopLayer() {
     dialog.close();
     return true;
   }
+  if (closeToc()) return true;
   if (!$("#drawer").hidden) {
     closeDrawer();
     return true;
@@ -4409,9 +4670,9 @@ function readerToolsBody() {
   const fullscreenAvailable = !!document.fullscreenEnabled;
   return `<div class="focus-tools-head"><strong>Reader tools</strong><button id="minimizeFocusTools" class="icon-btn" aria-label="Close reader tools">${icon("x")}</button></div>
     <span class="menu-label">APPEARANCE</span>
-    <div class="focus-tools-row"><button id="toolLayout" class="chip">${icon("panels-top-left")}${mode === "auto" ? "Auto spread" : mode === "spread" ? "Book spread" : "Single page"}</button><button id="toolTheme" class="chip">${icon("sun")}${themeLabel()}</button><button id="toolBackground" class="chip">${icon("image")}Background</button></div>
+    <div class="focus-tools-row"><button id="toolLayout" class="chip">${icon("panels-top-left")}${layoutLabel()}</button><button id="toolTheme" class="chip">${icon("sun")}${themeLabel()}</button><button id="toolBackground" class="chip">${icon("image")}Background</button></div>
     <span class="menu-label">PAGES</span>
-    <div class="focus-tools-grid"><button id="toolFilmstrip" aria-pressed="${filmOn}">${icon("gallery-horizontal-end")}<span>Page thumbnails</span></button><button id="toolGoToPage">${icon("book-open")}<span>Go to page</span></button><button id="toolBookmark">${icon("bookmark-plus")}<span>Bookmark page</span></button><button id="toolReference">${icon("panels-left-bottom")}<span>Reference view</span></button><button id="toolSound">${icon(muted ? "volume-x" : "volume-2")}<span>${muted ? "Sound off" : "Page sound"}</span></button><button id="toolTimer">${icon("timer")}<span>${focusEnd ? "Stop timer" : "20-min ritual"}</span></button>${fullscreenAvailable ? `<button id="toolFullscreen">${icon("expand")}<span>Fullscreen</span></button>` : ""}<button id="toolClips">${icon("paperclip")}<span>Notes &amp; highlights</span></button><button id="toolGuide">${icon("circle-help")}<span>Reader guide</span></button><button id="toolTour">${icon("book-open-check")}<span>Guided tour</span></button><button id="toolHome">${icon("library-big")}<span>My library</span></button></div>
+    <div class="focus-tools-grid"><button id="toolEdgeTap" aria-pressed="${edgeTapTurn}">${icon("columns-2")}<span>Tap borders to turn</span></button><button id="toolTrimMargins" aria-pressed="${trimMargins}">${icon("crop")}<span>Trim page margins</span></button><button id="toolPreserve" aria-pressed="${preserveImages}">${icon("image")}<span>Preserve pictures</span></button><button id="toolFilmstrip" aria-pressed="${filmOn}">${icon("gallery-horizontal-end")}<span>Page thumbnails</span></button><button id="toolGoToPage">${icon("book-open")}<span>Go to page</span></button><button id="toolBookmark">${icon("bookmark-plus")}<span>Bookmark page</span></button><button id="toolReference">${icon("panels-left-bottom")}<span>Reference view</span></button><button id="toolSound">${icon(muted ? "volume-x" : "volume-2")}<span>${muted ? "Sound off" : "Page sound"}</span></button><button id="toolTimer">${icon("timer")}<span>${focusEnd ? "Stop timer" : "20-min ritual"}</span></button>${fullscreenAvailable ? `<button id="toolFullscreen">${icon("expand")}<span>Fullscreen</span></button>` : ""}<button id="toolClips">${icon("paperclip")}<span>Notes &amp; highlights</span></button><button id="toolGuide">${icon("circle-help")}<span>Reader guide</span></button><button id="toolTour">${icon("book-open-check")}<span>Guided tour</span></button><button id="toolHome">${icon("library-big")}<span>My library</span></button></div>
     <p class="fine-print">Select text by pressing and holding a word, then keep dragging to extend the selection.</p>`;
 }
 
@@ -4467,6 +4728,27 @@ function openReaderTools() {
   act("toolLayout", () => setTimeout(() => toggleMenu("layout", showLayout)));
   act("toolTheme", () => setTimeout(() => toggleMenu("theme", showThemes)));
   act("toolBackground", () => showBackgrounds());
+  act("toolEdgeTap", () => {
+    edgeTapTurn = !edgeTapTurn;
+    store.put("settings", edgeTapTurn, "edgeTapTurn").catch(() => {});
+    toast(
+      edgeTapTurn
+        ? "Tap the left or right border to turn a page."
+        : "Border taps no longer turn pages.",
+    );
+  });
+  act("toolTrimMargins", () => setTrimMargins(!trimMargins));
+  act("toolPreserve", async () => {
+    preserveImages = !preserveImages;
+    document.body.classList.toggle("preserve-images", preserveImages);
+    await store.put("settings", preserveImages, "preserveImages");
+    await render();
+    toast(
+      preserveImages
+        ? "Pictures keep their own colours."
+        : "The theme colours pictures along with the page.",
+    );
+  });
   act("toolReference", () => showReference(page));
   act("toolTimer", () => {
     focusEnd = focusEnd ? 0 : Date.now() + 20 * 60000;
@@ -4582,16 +4864,21 @@ let lastTap = 0,
 function curlPoint(e) {
   const r = $("#rightPage").getBoundingClientRect(),
     w = curl.w;
-  if (gesture.interior)
-    return interiorFoldPoint(
+  if (gesture.interior) {
+    const anchorY = curl.c.y;
+    const point = interiorFoldPoint(
       w,
       curl.h,
-      curl.c.y,
+      anchorY,
       { x: gesture.startX, y: gesture.startY },
       e,
       r,
       gesture.reverse,
     );
+    // A grab in the middle of the sheet folds the paper sideways; the finger's
+    // vertical travel is damped so a straight swipe never lifts the whole page.
+    return { x: point.x, y: anchorY + (point.y - anchorY) * 0.35 };
+  }
   return {
     x: ((e.clientX - r.left) / r.width) * w,
     y: ((e.clientY - r.top) / r.height) * curl.h,
@@ -4846,6 +5133,14 @@ async function pointerEnd(e, cancel = false) {
       distance = Math.hypot(e.clientX - g.startX, e.clientY - g.startY),
       vx = flick * (g.reverse ? -1 : 1),
       progress = turnProgress(curl.w, curl.p.x, g.reverse);
+    // A tap on the paper's own outer edge is not a page turn any more: the
+    // border strips (1.3) own taps, and a tap that is not in one springs the
+    // sheet back. Dragging still curls from anywhere, exactly as before.
+    if (distance < 7 && cancel === false && !edgeTapDirection(e.clientX)) {
+      curl.release(false, () => {}, { velocity: 0 });
+      lastTap = Date.now();
+      return;
+    }
     // The finger moved in CSS pixels; the sheet lives in its own raster pixels,
     // which are 2–4× larger on a phone. Without this the throw was scaled away.
     const pageRect = $("#rightPage").getBoundingClientRect(),
@@ -4862,6 +5157,9 @@ async function pointerEnd(e, cancel = false) {
     });
     turning = true;
     if (complete) pageAudio.play();
+    // The page has been turned here, so the border zone must not turn it again
+    // when the same pointerup reaches it.
+    if (complete) edgeTapHandledAt = Date.now();
     // Same rule as a key press: the sheet that flies away is a picture of the
     // page being left, so the next page can be swapped in underneath it at
     // once. A drag that snaps back keeps the page it started on.
@@ -4883,10 +5181,16 @@ async function pointerEnd(e, cancel = false) {
     const dx = e.clientX - g.startX,
       dy = e.clientY - g.startY;
     if (Math.hypot(dx, dy) < 8 || horizontalIntent(dx, dy)) {
+      // The border zone must not turn the same page a second time.
+      edgeTapHandledAt = Date.now();
       await go(g.leftPage);
       return;
     }
   }
+  // A tap that lands in a border strip belongs to the edge zone (1.3). It has
+  // already been turned there, and it must never arm the double-tap zoom, or a
+  // run of rapid page taps would zoom the page instead of the book.
+  if (!g.pan && !g.pinch && edgeTapDirection(e.clientX)) lastTap = 0;
   const now = Date.now();
   if (
     now - lastTap < 300 &&
@@ -4928,13 +5232,17 @@ function leaveFocusMode() {
   fullscreen = false;
   $("#focusPanel").hidden = true;
   $("#focusTools").setAttribute("aria-expanded", "false");
-  $("#filmstrip").hidden = false;
+  // Back to whatever the reader had: dropping focus mode must not silently
+  // reopen a dock they had shut.
+  setFilmstripCollapsed(filmstripCollapsed, { persist: false });
   $("#focus").innerHTML = icon("maximize") + "<span>Focus mode</span>";
   refreshIcons();
   clearPageCache();
   render().catch(fail);
 }
 on("exitFocus", leaveFocusMode);
+on("tocBtn", showToc);
+wireShutter();
 $("#resumeDialog").onclick = () => {
   $("#resumeDialog").hidden = true;
   $("#dialog").showModal();
@@ -5219,7 +5527,25 @@ on("filmToggle", () => {
   refitAfterShutter();
 });
 $("#pageInput").onchange = run((e) => go(+e.target.value));
-$("#drawerBackdrop").onclick = closeDrawer;
+// A rotated phone or a resized window must never leave the reference panel
+// hanging off the edge it was dragged to.
+window.addEventListener("resize", () => {
+  const panel = $("#reference");
+  if (!panel || panel.hidden) return;
+  applyReferenceBox(
+    {
+      left: panel.offsetLeft,
+      top: panel.offsetTop,
+      width: panel.offsetWidth,
+      height: panel.offsetHeight,
+    },
+    { persist: false },
+  );
+});
+$("#drawerBackdrop").onclick = () => {
+  closeToc();
+  closeDrawer();
+};
 $("#pdfFile").onchange = run(async (e) => {
   const files = [...e.target.files].filter((f) => {
     if (supportsBook(f.name)) return true;
@@ -5500,15 +5826,35 @@ async function init() {
   // `undefined` means the reader has never chosen; a stored `null` means they
   // chose "No background" and must not be handed the built-in room again.
   const savedLibrary = await store.get("settings", "backgroundLibrary");
+  // A library written before the built-in rooms existed has no `userCustomized`
+  // mark and no choice in it: it is a default that was saved, not a preference,
+  // and the reader who never touched it gets the candlelit stacks and the oak
+  // desk like every new install. A record with a mark, or with any choice of
+  // its own ("No background" included), wins for good.
+  const legacyDefault =
+    savedLibrary !== undefined &&
+    !savedLibrary?.userCustomized &&
+    !savedLibrary?.home &&
+    !savedLibrary?.reader &&
+    !savedLibrary?.images?.length;
   artwork =
-    savedLibrary === undefined
-      ? { ...DEFAULT_LIBRARY }
+    savedLibrary === undefined || legacyDefault
+      ? {
+          ...DEFAULT_LIBRARY,
+          ...(legacyDefault ? savedLibrary : {}),
+          home: "builtin-candles",
+          reader: "builtin-desk-oak",
+          dim: savedLibrary?.dim ?? 0.44,
+        }
       : { ...EMPTY_LIBRARY, ...savedLibrary };
   applyArtwork();
-  document.body.classList.toggle(
-    "preserve-images",
-    !!(await store.get("settings", "preserveImages")),
-  );
+  // Only an explicit "off" turns preservation off: the reader who has never
+  // touched the switch gets the behaviour the switch promises.
+  const savedEdgeTap = await store.get("settings", "edgeTapTurn");
+  edgeTapTurn = savedEdgeTap !== false;
+  const savedPreserve = await store.get("settings", "preserveImages");
+  preserveImages = savedPreserve !== false;
+  document.body.classList.toggle("preserve-images", preserveImages);
   navigator.storage?.persist?.().catch(() => {});
   nativeVaultEnabled =
     store.isNative() && !!(await store.get("settings", "nativeAutoBackup"));
@@ -5593,6 +5939,1094 @@ async function clearNativeWebCaches() {
     /* a locked-down WebView simply has nothing to clean */
   }
 }
+/* ── 1.1 continuous vertical scroll ──────────────────────────────────────────
+ * A webtoon is one very tall page after another: the fold, the spread and every
+ * gesture built on them assume a page that fits on the screen. Scroll mode
+ * renders the same rasters into a virtualised stack instead, and keeps the page
+ * number, the filmstrip, the progress readout and the saved position pointed at
+ * whatever the middle of the viewport is showing.
+ */
+let scrollDoc = null;
+let scrollSyncTimer = 0;
+function isScrollMode() {
+  return mode === "scroll";
+}
+function scrollStackEl() {
+  return $("#scrollStack");
+}
+/** Slots are sized from the paper's own shape, so they can be laid out before
+ * any of them has been rasterised. */
+function scrollAspect() {
+  const known = cache.get(page)?.aspect || cache.get(1)?.aspect;
+  return known || 0.737;
+}
+async function buildScrollStack() {
+  const stack = scrollStackEl();
+  if (!stack || !pdf) return;
+  destroyScrollStack();
+  stack.hidden = false;
+  // The page's own shape, read from the document rather than from a raster that
+  // may not exist yet: slots laid out on a guess jumped when they were painted.
+  let aspect = scrollAspect();
+  try {
+    const got = await withTimeout(pdf.getPage(1), PAGE_TIMEOUT);
+    if (got.ok) {
+      const view = got.value.getViewport({ scale: 1 });
+      if (view.width > 0 && view.height > 0) aspect = view.width / view.height;
+      try {
+        got.value.cleanup?.();
+      } catch {
+        /* already released */
+      }
+    }
+  } catch {
+    /* the fallback aspect is good enough to lay out a slot */
+  }
+  const frag = document.createDocumentFragment();
+  for (let n = 1; n <= pdf.numPages; n += 1) {
+    const slot = document.createElement("div");
+    slot.className = "scroll-page";
+    slot.dataset.page = String(n);
+    slot.style.aspectRatio = String(aspect);
+    frag.append(slot);
+  }
+  stack.append(frag);
+  scrollSlots.clear();
+  for (const el of stack.querySelectorAll(".scroll-page"))
+    scrollSlots.set(+el.dataset.page, {
+      el,
+      canvas: null,
+      hl: null,
+      preserve: null,
+      doc: null,
+    });
+  scrollObserver = new IntersectionObserver(
+    (entries) => {
+      for (const item of entries) {
+        if (!item.isIntersecting) continue;
+        const n = +item.target.dataset.page;
+        if (n > 0) paintScrollPage(n).catch(() => {});
+      }
+    },
+    { root: stack, rootMargin: "600px 0px", threshold: 0 },
+  );
+  for (const slot of scrollSlots.values()) scrollObserver.observe(slot.el);
+  stack.addEventListener("scroll", onScrollStackScroll, { passive: true });
+  cropBoxes.clear();
+}
+function destroyScrollStack() {
+  const stack = scrollStackEl();
+  if (scrollObserver) {
+    scrollObserver.disconnect();
+    scrollObserver = null;
+  }
+  stack?.removeEventListener("scroll", onScrollStackScroll);
+  scrollSyncTimer && clearTimeout(scrollSyncTimer);
+  scrollSyncTimer = 0;
+  for (const slot of scrollSlots.values()) {
+    if (slot.canvas) releaseCanvas(slot.canvas);
+    if (slot.hl) releaseCanvas(slot.hl);
+    if (slot.preserve) releaseCanvas(slot.preserve);
+    try {
+      slot.entry?.pdfPage?.cleanup?.();
+    } catch {
+      /* already released */
+    }
+  }
+  scrollSlots.clear();
+  if (stack) {
+    stack.hidden = true;
+    stack.replaceChildren();
+  }
+  scrollDoc = null;
+}
+function scrollPageWidth() {
+  const stack = scrollStackEl();
+  return Math.max(120, Math.round(stack?.clientWidth || innerWidth));
+}
+/** One slot: the page raster (theme through a CSS canvas filter, exactly as the
+ * paper canvas gets it), its highlights and its preserved-image layer. */
+async function paintScrollPage(n) {
+  const slot = scrollSlots.get(n);
+  if (!slot || !pdf) return null;
+  if (slot.canvas && slot.doc === pdf) return slot;
+  const doc = pdf;
+  const entry = await getPageCanvas(n, Math.min(zoom, 2));
+  if (!entry) return null;
+  if (pdf !== doc || !scrollSlots.has(n)) {
+    releaseEntry(entry);
+    return null;
+  }
+  const crop = rememberCrop(n, entry);
+  const canvas = slot.canvas || document.createElement("canvas");
+  canvas.className = "scroll-canvas";
+  paintEntry(canvas, entry, crop);
+  // The theme is a filter on the raster, so a slot already on screen can follow
+  // a theme change without being rasterised again.
+  canvas.style.filter = themeFilter();
+  slot.el.style.aspectRatio = `${canvas.width} / ${canvas.height}`;
+  if (!canvas.isConnected) slot.el.append(canvas);
+  const hl = slot.hl || document.createElement("canvas");
+  hl.className = "scroll-highlights";
+  hl.width = canvas.width;
+  hl.height = canvas.height;
+  const hctx = hl.getContext("2d");
+  hctx.clearRect(0, 0, hl.width, hl.height);
+  drawScrollHighlights(hctx, n, hl.width, hl.height, crop);
+  if (!hl.isConnected) slot.el.append(hl);
+  const preserve = slot.preserve || document.createElement("canvas");
+  preserve.className = "image-preserve-layer";
+  if (!preserve.isConnected) slot.el.append(preserve);
+  await paintPreserveLayer(preserve, n, entry, crop);
+  slot.canvas = canvas;
+  slot.hl = hl;
+  slot.preserve = preserve;
+  slot.entry = entry;
+  slot.doc = doc;
+  evictScrollPages(n);
+  return slot;
+}
+/** Highlights are stored in untrimmed page coordinates, like everywhere else. */
+function drawScrollHighlights(ctx, n, w, h, crop) {
+  for (const item of state?.textHighlights?.[n] || []) {
+    ctx.save();
+    ctx.globalAlpha = 0.42;
+    ctx.fillStyle = item.color;
+    for (const rect of item.rects || []) {
+      const r = cropRect(rect, crop);
+      ctx.fillRect(r.x * w, r.y * h, r.w * w, r.h * h);
+    }
+    ctx.restore();
+  }
+}
+/** Four or five live rasters is all a phone can hold; anything further than
+ * three pages from the reader is dropped and will be drawn again on the way
+ * back. */
+function evictScrollPages(center) {
+  for (const [n, slot] of scrollSlots) {
+    if (!slot.canvas || Math.abs(n - center) <= 2) continue;
+    releaseCanvas(slot.canvas);
+    slot.canvas.remove();
+    if (slot.hl) {
+      releaseCanvas(slot.hl);
+      slot.hl.remove();
+    }
+    if (slot.preserve) {
+      releaseCanvas(slot.preserve);
+      slot.preserve.remove();
+    }
+    slot.canvas = slot.hl = slot.preserve = null;
+    slot.doc = null;
+    try {
+      slot.entry?.pdfPage?.cleanup?.();
+    } catch {
+      /* already released */
+    }
+    slot.entry = null;
+  }
+}
+function scrollSlotTop(n) {
+  const slot = scrollSlots.get(n);
+  const stack = scrollStackEl();
+  if (!slot || !stack) return null;
+  return (
+    slot.el.offsetTop -
+    (stack.querySelector(".scroll-page[data-page='1']")?.offsetTop || 0)
+  );
+}
+function scrollToSlot(n, animate = false) {
+  const stack = scrollStackEl();
+  const slot = scrollSlots.get(n);
+  if (!stack || !slot) return;
+  // The stack is the slots' offset parent, so their offsetTop is already the
+  // scroll position they belong at.
+  stack.scrollTo({
+    top: Math.max(0, slot.offsetTop),
+    behavior: animate ? "smooth" : "auto",
+  });
+}
+function onScrollStackScroll() {
+  if (scrollSyncTimer) return;
+  scrollSyncTimer = setTimeout(() => {
+    scrollSyncTimer = 0;
+    syncScrollPosition();
+  }, 110);
+}
+/** The page in the middle of the viewport is the page the reader is on. */
+function syncScrollPosition() {
+  const stack = scrollStackEl();
+  if (!stack || !scrollSlots.size || !pdf) return;
+  const box = stack.getBoundingClientRect();
+  const middle = box.top + stack.clientHeight / 2;
+  let best = page,
+    bestDistance = Infinity;
+  for (const [n, slot] of scrollSlots) {
+    const r = slot.el.getBoundingClientRect();
+    const distance = Math.abs((r.top + r.bottom) / 2 - middle);
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      best = n;
+    }
+  }
+  if (best === page) return;
+  page = best;
+  // The reader's new place decides what may stay in memory, so a fast scroll
+  // cannot leave a trail of rasters behind it.
+  evictScrollPages(page);
+  syncScrollChrome();
+  paintScrollPage(page).catch(() => {});
+  scheduleSave();
+  updateReadingStats();
+  updateTocActive();
+}
+function syncScrollChrome() {
+  if (!pdf) return;
+  $("#pageInput").value = page;
+  $("#progressPercent").textContent =
+    `${Math.round((page / pdf.numPages) * 100)}%`;
+  $("#layout span").textContent = layoutLabel();
+  $$(".thumb").forEach((el) =>
+    el.classList.toggle("selected", +el.dataset.page === page),
+  );
+  centerFilmOnPage();
+  for (const slot of scrollSlots.values())
+    if (slot.canvas) slot.canvas.style.filter = themeFilter();
+}
+function layoutLabel() {
+  return mode === "scroll"
+    ? "Vertical scroll"
+    : mode === "auto"
+      ? "Auto spread"
+      : mode === "spread"
+        ? "Book spread"
+        : "Single page";
+}
+async function renderScroll(token) {
+  const stack = scrollStackEl();
+  if (!stack) return;
+  if (scrollDoc !== pdf || !stack.childElementCount) {
+    stack.hidden = false;
+    await buildScrollStack();
+    if (token !== renderToken) return;
+    hideVeil();
+    scrollToSlot(page, false);
+    syncScrollChrome();
+  }
+  hideVeil();
+  await paintScrollPage(page);
+  if (token !== renderToken) return;
+  syncScrollChrome();
+  scheduleSave();
+}
+/**
+ * The one automatic decision this reader makes about layout.
+ *
+ * A manhwa or a webtoon is a column, not a page: pages three times taller than
+ * they are wide cannot be shown whole on a phone. When the reader has never
+ * chosen a layout for this book and nothing has been decided for it before,
+ * four pages are measured and the strip layout is picked for them. A mixed book
+ * (a normal page, a tall panel, a square) has no such shape and stays a book.
+ */
+async function autoDetectStrip() {
+  if (!pdf || state.layoutChosen) return false;
+  if ((state.readingMode || "auto") !== "auto") return false;
+  const doc = pdf;
+  const sample = Math.max(1, Math.min(4, doc.numPages));
+  const ratios = [];
+  for (let i = 1; i <= sample; i += 1) {
+    let proxy = null;
+    try {
+      const got = await withTimeout(doc.getPage(i), PAGE_TIMEOUT);
+      if (!got.ok) continue;
+      proxy = got.value;
+      const view = proxy.getViewport({ scale: 1 });
+      if (view.width > 0 && view.height > 0)
+        ratios.push(view.height / view.width);
+    } catch {
+      /* an unreadable page is simply not part of the sample */
+    } finally {
+      try {
+        proxy?.cleanup?.();
+      } catch {
+        /* already released */
+      }
+    }
+    if (pdf !== doc) return false;
+  }
+  if (!ratios.length) return false;
+  const tall = ratios.some((r) => r >= 2.6);
+  const columnar =
+    ratios.length >= Math.min(2, doc.numPages) &&
+    ratios.filter((r) => r >= 2.1).length / ratios.length >= 0.6;
+  if (!tall && !columnar) return false;
+  mode = "scroll";
+  state.readingMode = "scroll";
+  toast(
+    "Vertical scroll enabled for this strip/manhwa. Change anytime in Layout.",
+  );
+  return true;
+}
+
+/** Every way in and out of scroll mode goes through here. */
+function updateReaderModeChrome() {
+  const surface = $("#bookSurface"),
+    stack = scrollStackEl();
+  const scroll = isScrollMode();
+  if (surface) surface.hidden = scroll;
+  if (stack) stack.hidden = !scroll;
+  $("#bookViewport").classList.toggle("scroll-mode", scroll);
+  if (scroll && zoom > 1) {
+    zoom = 1;
+    surface?.style.setProperty("--zoom", 1);
+    $("#bookViewport").classList.remove("zoomed");
+  }
+  if (!scroll && scrollSlots.size) destroyScrollStack();
+}
+
+/* ── 1.2 true per-image preservation ────────────────────────────────────────
+ * The old switch was a whole-page bypass: it dropped the theme filter from the
+ * paper, so the ink went black on a dark page and the photographs stayed right
+ * by accident. What the reader asked for is narrower — keep the *pictures* in
+ * their own colours and let the theme invert the type.
+ */
+const OPS = pdfjs.OPS;
+const IMAGE_MIN_PX = 24;
+function multiplyMatrix(m, x) {
+  return [
+    m[0] * x[0] + m[2] * x[1],
+    m[1] * x[0] + m[3] * x[1],
+    m[0] * x[2] + m[2] * x[3],
+    m[1] * x[2] + m[3] * x[3],
+    m[0] * x[4] + m[2] * x[5] + m[4],
+    m[1] * x[4] + m[3] * x[5] + m[5],
+  ];
+}
+function sameMatrix(a, b) {
+  return a.every((v, i) => Math.abs(v - b[i]) < 1e-6);
+}
+/** Every painted image on a page, as normalised page rectangles. */
+async function pageImageRects(n, entry) {
+  if (!entry?.pdfPage) return [];
+  const hit = imageRects.get(n);
+  if (hit && hit.page === entry.pdfPage) return hit.rects;
+  let list;
+  try {
+    const got = await withTimeout(
+      entry.pdfPage.getOperatorList(),
+      PAGE_TIMEOUT,
+    );
+    if (!got.ok) return [];
+    list = got.value;
+  } catch {
+    return [];
+  }
+  if (!list?.fnArray?.length) return [];
+  const view = entry.pdfPage.getViewport({ scale: 1 });
+  const width = view.width || entry.pdfWidth || 1;
+  const height = view.height || entry.pdfHeight || 1;
+  let ctm = [1, 0, 0, 1, 0, 0];
+  const stack = [];
+  const rects = [];
+  const capture = () => {
+    const corners = [
+      [0, 0],
+      [1, 0],
+      [0, 1],
+      [1, 1],
+    ].map(([x, y]) => [
+      ctm[0] * x + ctm[2] * y + ctm[4],
+      ctm[1] * x + ctm[3] * y + ctm[5],
+    ]);
+    const xs = corners.map((p) => p[0]),
+      ys = corners.map((p) => p[1]);
+    const x0 = Math.min(...xs),
+      x1 = Math.max(...xs),
+      y0 = Math.min(...ys),
+      y1 = Math.max(...ys);
+    // PDF user space has y pointing up; the page raster has it pointing down.
+    let rect = {
+      x: x0 / width,
+      y: 1 - y1 / height,
+      w: (x1 - x0) / width,
+      h: (y1 - y0) / height,
+    };
+    // A 4x4 spacer or a hairline rule is not a picture: leaving them out keeps
+    // the layer cheap and stops it from re-painting the page's own type.
+    if (rect.w * width < IMAGE_MIN_PX || rect.h * height < IMAGE_MIN_PX) return;
+    rect = {
+      x: Math.max(0, Math.min(1, rect.x)),
+      y: Math.max(0, Math.min(1, rect.y)),
+      w: Math.max(0, Math.min(1, rect.w)),
+      h: Math.max(0, Math.min(1, rect.h)),
+    };
+    if (rect.w <= 0 || rect.h <= 0) return;
+    if (rects.some((r) => sameRect(r, rect))) return;
+    rects.push(rect);
+  };
+  for (let i = 0; i < list.fnArray.length; i += 1) {
+    const fn = list.fnArray[i],
+      args = list.argsArray[i];
+    if (fn === OPS.save) stack.push(ctm);
+    else if (fn === OPS.restore) ctm = stack.pop() || [1, 0, 0, 1, 0, 0];
+    else if (fn === OPS.transform) ctm = multiplyMatrix(ctm, args);
+    else if (fn === OPS.paintImageXObject || fn === OPS.paintInlineImageXObject)
+      capture();
+    else if (fn === OPS.paintJpegXObject || fn === OPS.paintImageMaskXObject)
+      capture();
+    else if (
+      fn === OPS.paintImageXObjectRepeat ||
+      fn === OPS.paintImageMaskXObjectRepeat
+    ) {
+      const count = Array.isArray(args?.[3]) ? args[3].length : 1;
+      for (let k = 0; k < Math.min(count, 64); k += 1) capture();
+    } else if (fn === OPS.paintFormXObjectBegin) {
+      stack.push(ctm);
+      if (Array.isArray(args?.[0])) ctm = multiplyMatrix(ctm, args[0]);
+    } else if (fn === OPS.paintFormXObjectEnd) ctm = stack.pop() || ctm;
+  }
+  imageRects.set(n, { page: entry.pdfPage, rects });
+  return rects;
+}
+function sameRect(a, b) {
+  return (
+    Math.abs(a.x - b.x) < 0.002 &&
+    Math.abs(a.y - b.y) < 0.002 &&
+    Math.abs(a.w - b.w) < 0.002 &&
+    Math.abs(a.h - b.h) < 0.002
+  );
+}
+/** How much of a region actually carries colour. A photograph of a red door is
+ * colourful; a scanned page of type is three greys. */
+function colourRatio(canvas, rect) {
+  if (!canvas?.width || !canvas?.height) return 0;
+  const w = 20,
+    h = Math.max(
+      4,
+      Math.round(
+        (20 * (rect.h * canvas.height)) / Math.max(1, rect.w * canvas.width),
+      ),
+    );
+  const probe = document.createElement("canvas");
+  probe.width = w;
+  probe.height = h;
+  const ctx = probe.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return 0;
+  try {
+    ctx.drawImage(
+      canvas,
+      Math.round(rect.x * canvas.width),
+      Math.round(rect.y * canvas.height),
+      Math.max(1, Math.round(rect.w * canvas.width)),
+      Math.max(1, Math.round(rect.h * canvas.height)),
+      0,
+      0,
+      w,
+      h,
+    );
+    const data = ctx.getImageData(0, 0, w, h).data;
+    let colourful = 0,
+      total = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      total += 1;
+      const r = data[i],
+        g = data[i + 1],
+        b = data[i + 2];
+      if (Math.max(r, g, b) - Math.min(r, g, b) > 28) colourful += 1;
+    }
+    return total ? colourful / total : 0;
+  } catch {
+    return 0;
+  } finally {
+    releaseCanvas(probe);
+  }
+}
+function stripBook() {
+  const kind = String(book?.kind || book?.format || "").toLowerCase();
+  return kind === "cbz" || kind === "cbr";
+}
+/** The rectangles on this page that must keep their own colours. */
+async function preservedRects(n, entry) {
+  if (!preserveImages || theme === "original") return [];
+  const rects = await pageImageRects(n, entry);
+  if (!rects.length) return [];
+  const kept = [];
+  for (const rect of rects) {
+    // Anything smaller than the page is a picture by construction.
+    if (rect.w * rect.h < 0.85) {
+      kept.push(rect);
+      continue;
+    }
+    if (stripBook() || colourRatio(entry.canvas, rect) >= 0.1) kept.push(rect);
+  }
+  return kept;
+}
+/** Draw the preserved pictures of a page, unfiltered, over its paper. */
+async function paintPreserveLayer(canvas, n, entry, crop) {
+  if (!canvas) return;
+  const rects = await preservedRects(n, entry);
+  if (!rects.length) {
+    if (canvas.width !== 1 || canvas.height !== 1) {
+      canvas.width = 1;
+      canvas.height = 1;
+    }
+    canvas.hidden = true;
+    return;
+  }
+  canvas.hidden = false;
+  const full = entry.canvas;
+  const sx = crop ? crop.x : 0,
+    sy = crop ? crop.y : 0,
+    sw = crop ? crop.w : 1,
+    sh = crop ? crop.h : 1;
+  const w = Math.max(1, Math.round(full.width * sw));
+  const h = Math.max(1, Math.round(full.height * sh));
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, w, h);
+  ctx.imageSmoothingQuality = "high";
+  for (const rect of rects) {
+    const dx = ((rect.x - sx) / sw) * w,
+      dy = ((rect.y - sy) / sh) * h,
+      dw = (rect.w / sw) * w,
+      dh = (rect.h / sh) * h;
+    if (dx + dw <= 0 || dy + dh <= 0 || dx >= w || dy >= h) continue;
+    ctx.drawImage(
+      full,
+      rect.x * full.width,
+      rect.y * full.height,
+      rect.w * full.width,
+      rect.h * full.height,
+      dx,
+      dy,
+      dw,
+      dh,
+    );
+  }
+}
+/**
+ * Preserving pictures asks the worker for a page's whole operator list, and the
+ * worker is the same one that draws the next page and the sheet in the air. On
+ * a turn that work must never be in front of the reader: it is queued, one page
+ * at a time, and it waits for the fold to land.
+ */
+const preserveQueue = new Map();
+let preserveTimer = 0;
+function schedulePreserveLayer(canvas, n, entry, crop) {
+  if (!canvas) return;
+  if (!preserveImages || theme === "original") {
+    canvas.hidden = true;
+    return;
+  }
+  preserveQueue.set(n, { canvas, entry, crop });
+  clearTimeout(preserveTimer);
+  preserveTimer = setTimeout(flushPreserveLayer, 240);
+}
+/** The theme decides whether pictures are preserved at all, so a new theme has
+ * to repaint the layer that carries them — even though the page itself only
+ * needs a CSS filter. */
+function refreshPreserve() {
+  if (!pdf || !state) return;
+  const entry = cache.get(page);
+  if (entry)
+    schedulePreserveLayer($("#pdfPreserve"), page, entry, cropFor(page));
+  const left = cache.get(page - 1);
+  if (left)
+    schedulePreserveLayer(
+      $("#leftPreserve"),
+      page - 1,
+      left,
+      cropFor(page - 1),
+    );
+}
+async function flushPreserveLayer() {
+  preserveTimer = 0;
+  if (turning || curl.running) {
+    preserveTimer = setTimeout(flushPreserveLayer, 260);
+    return;
+  }
+  for (const [n, queued] of [...preserveQueue]) {
+    preserveQueue.delete(n);
+    await paintPreserveLayer(queued.canvas, n, queued.entry, queued.crop).catch(
+      () => {},
+    );
+    // One page per pass: the next one only runs if the reader has stopped
+    // moving, so a fast flip never builds a queue of operator lists.
+    if (preserveQueue.size) {
+      preserveTimer = setTimeout(flushPreserveLayer, 90);
+      return;
+    }
+  }
+}
+/* ── 1.4 full hierarchical contents ─────────────────────────────────────────
+ * A PDF's outline is the only map of the book the file itself carries, and a
+ * comic or a manual is unusable without it. It is read on the worker, kept as a
+ * tree and shown in a left drawer with its own indentation, page numbers and
+ * the reader's current place highlighted.
+ */
+let tocSeq = 0;
+let tocExpanded = new Set();
+function tocIcon(name) {
+  return icon(name);
+}
+function tocTrim(title) {
+  return String(title || "")
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 300);
+}
+async function loadOutline() {
+  tocTree = [];
+  tocExpanded = new Set();
+  const token = ++tocLoading;
+  updateTocButton();
+  if (!pdf) return;
+  const doc = pdf;
+  let outline = null;
+  try {
+    const got = await withTimeout(doc.getOutline(), PAGE_TIMEOUT);
+    if (got.ok) outline = got.value;
+  } catch {
+    outline = null;
+  }
+  if (pdf !== doc || token !== tocLoading) return;
+  let tree = [];
+  if (Array.isArray(outline) && outline.length)
+    tree = await outlineToTree(outline, doc, token);
+  if (pdf !== doc || token !== tocLoading) return;
+  if (!tree.length && Array.isArray(book?.toc) && book.toc.length)
+    tree = tocFromBook(book.toc);
+  tocTree = tree;
+  tocSeedExpanded();
+  updateTocButton();
+}
+async function outlineToTree(items, doc, token) {
+  let seen = 0;
+  const walk = async (list, level) => {
+    const nodes = [];
+    if (!Array.isArray(list) || level > 20) return nodes;
+    for (const raw of list) {
+      if (!raw || typeof raw.title !== "string") continue;
+      // Nothing in an outline may throw the drawer away: one broken
+      // destination costs that row, not the map.
+      try {
+        const title = tocTrim(raw.title);
+        if (!title) continue;
+        const node = {
+          id: `t${(tocSeq += 1)}`,
+          title,
+          page: null,
+          bold: !!raw.bold,
+          italic: !!raw.italic,
+          children: [],
+        };
+        let dest = raw.dest;
+        if (typeof dest === "string") dest = await doc.getDestination(dest);
+        if (pdf !== doc || token !== tocLoading) return nodes;
+        const ref = Array.isArray(dest) ? dest[0] : null;
+        if (typeof ref === "number") node.page = ref + 1;
+        else if (ref && typeof ref === "object")
+          node.page = (await doc.getPageIndex(ref)) + 1;
+        if (
+          node.page !== null &&
+          !(node.page >= 1 && node.page <= doc.numPages)
+        )
+          node.page = null;
+        if (Array.isArray(raw.items) && raw.items.length)
+          node.children = await walk(raw.items, level + 1);
+        // A part heading with no destination of its own is still part of the
+        // map; a leaf with neither a page nor children is nothing at all.
+        if (node.page === null && !node.children.length) continue;
+        nodes.push(node);
+        seen += 1;
+        if (seen % 30 === 0) await new Promise((r) => setTimeout(r, 0));
+      } catch {
+        /* skip this row */
+      }
+    }
+    return nodes;
+  };
+  return walk(items, 0);
+}
+/** The importer's contents, for books whose outline the file does not carry. */
+function tocFromBook(list) {
+  const node = (raw) => {
+    const title = tocTrim(raw?.title);
+    if (!title) return null;
+    return {
+      id: `t${(tocSeq += 1)}`,
+      title,
+      page: Number.isInteger(raw.page) && raw.page > 0 ? raw.page : null,
+      bold: !!raw.bold,
+      italic: !!raw.italic,
+      children: (Array.isArray(raw.children) ? raw.children : [])
+        .map(node)
+        .filter(Boolean),
+    };
+  };
+  // The importers write a tree (a heading's own children under it). A flat list
+  // with levels is accepted too, so an older stored book still opens.
+  if (list.some((item) => Array.isArray(item?.children)))
+    return list.map(node).filter(Boolean);
+  const roots = [];
+  const stack = [];
+  for (const raw of list) {
+    if (!raw) continue;
+    const title = tocTrim(raw.title);
+    if (!title) continue;
+    const level = Math.max(
+      0,
+      Math.min(20, Number.isInteger(raw.level) ? raw.level : 0),
+    );
+    const entry = {
+      id: `t${(tocSeq += 1)}`,
+      title,
+      page: Number.isInteger(raw.page) && raw.page > 0 ? raw.page : null,
+      bold: false,
+      italic: false,
+      children: [],
+    };
+    stack.length = Math.min(stack.length, level);
+    const parent = level > 0 ? stack[level - 1] : null;
+    if (parent) parent.children.push(entry);
+    else roots.push(entry);
+    stack[level] = entry;
+  }
+  return roots;
+}
+function updateTocButton() {
+  const btn = $("#tocBtn");
+  if (!btn) return;
+  btn.hidden =
+    !tocTree.length ||
+    !pdf ||
+    !book ||
+    document.body.classList.contains("at-home");
+}
+function tocWalk(nodes, fn, trail = []) {
+  for (const node of nodes) {
+    fn(node, trail);
+    tocWalk(node.children, fn, [...trail, node.id]);
+  }
+}
+/** The row the reader is in: the last entry at or before the current page. */
+function tocActiveId() {
+  let best = null,
+    bestPage = 0;
+  tocWalk(tocTree, (node) => {
+    if (node.page !== null && node.page <= page && node.page >= bestPage) {
+      best = node.id;
+      bestPage = node.page;
+    }
+  });
+  return best;
+}
+/** The tree opens one level deep the first time it is read, and remembers what
+ * the reader closed afterwards. */
+function tocSeedExpanded() {
+  tocExpanded = new Set();
+  for (const node of tocTree)
+    if (node.children.length) tocExpanded.add(node.id);
+  const active = tocActiveId();
+  if (active)
+    tocWalk(tocTree, (node, trail) => {
+      if (node.id === active) for (const id of trail) tocExpanded.add(id);
+    });
+}
+function tocOpenIds() {
+  const open = new Set(tocExpanded);
+  const active = tocActiveId();
+  if (active) {
+    tocWalk(tocTree, (node, trail) => {
+      if (node.id === active) for (const id of trail) open.add(id);
+    });
+  }
+  return open;
+}
+function tocRowsHtml(nodes, level, open, active) {
+  return nodes
+    .map((node) => {
+      const kids = node.children.length > 0;
+      const isOpen = kids && open.has(node.id);
+      const heading = node.page === null;
+      const twist = kids
+        ? `<button class="toc-twist" data-twist="${node.id}" aria-expanded="${isOpen}" aria-label="${isOpen ? "Collapse" : "Expand"} ${esc(node.title)}">${tocIcon(isOpen ? "chevron-down" : "chevron-right")}</button>`
+        : `<span class="toc-twist is-leaf" aria-hidden="true"></span>`;
+      return `<div class="toc-node"><div class="toc-row${node.id === active ? " active" : ""}${heading ? " is-heading" : ""}" data-id="${node.id}" data-page="${heading ? "" : node.page}" style="--toc-depth:${Math.min(level, 6)}">
+        ${twist}<span class="toc-title"${node.bold ? ' style="font-weight:600"' : ""}${node.italic ? ' data-italic="1"' : ""}>${esc(node.title)}</span>${heading ? "" : `<span class="toc-page">${node.page}</span>`}</div>
+        ${isOpen ? `<div class="toc-children">${tocRowsHtml(node.children, level + 1, open, active)}</div>` : ""}</div>`;
+    })
+    .join("");
+}
+function tocHeadHtml() {
+  const total = pdf?.numPages || 1;
+  const percent = Math.round((page / total) * 100);
+  const cover = book?.cover
+    ? `<img class="toc-cover" alt="" src="${book.cover}">`
+    : `<span class="toc-cover toc-cover-empty">${tocIcon("book-open")}</span>`;
+  const size = Number(book?.fileSize || 0);
+  const sizeLabel =
+    size >= 1024 * 1024
+      ? `${(size / (1024 * 1024)).toFixed(1)} MB`
+      : `${Math.max(1, Math.round(size / 1024))} KB`;
+  const kind = String(
+    book?.sourceFormat || book?.format || "pdf",
+  ).toUpperCase();
+  return `<div class="toc-head">${cover}<div class="toc-head-copy"><strong class="toc-book-title">${esc(book?.title || "This book")}</strong><span class="toc-meta">${sizeLabel} · ${esc(kind)}</span><div class="toc-progress" aria-hidden="true"><span style="width:${percent}%"></span></div><span class="toc-place">Page ${page} of ${total} · ${percent}%</span></div><button id="closeToc" class="icon-btn" aria-label="Close table of contents">${tocIcon("x")}</button></div>`;
+}
+function paintToc() {
+  const drawer = $("#tocDrawer");
+  if (!drawer || drawer.hidden) return;
+  const open = tocOpenIds();
+  const active = tocActiveId();
+  const scroll = drawer.querySelector(".toc-body")?.scrollTop || 0;
+  drawer.innerHTML = `${tocHeadHtml()}<div class="toc-body" role="tree">${
+    tocTree.length
+      ? tocRowsHtml(tocTree, 0, open, active)
+      : `<p class="toc-empty">This book has no table of contents.</p>`
+  }</div>`;
+  const body = drawer.querySelector(".toc-body");
+  if (body) body.scrollTop = scroll;
+  wireToc();
+  refreshIcons();
+  const row = drawer.querySelector(".toc-row.active");
+  row?.scrollIntoView({ block: "center" });
+}
+function wireToc() {
+  const drawer = $("#tocDrawer");
+  if (!drawer) return;
+  $("#closeToc")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    closeToc();
+  });
+  drawer.querySelectorAll("[data-twist]").forEach(
+    (el) =>
+      (el.onclick = (e) => {
+        e.stopPropagation();
+        const id = el.dataset.twist;
+        if (tocExpanded.has(id)) tocExpanded.delete(id);
+        else tocExpanded.add(id);
+        // Collapsing a heading must also collapse what is under it, or a
+        // reopened branch shows its grandchildren with no parent in sight.
+        paintToc();
+      }),
+  );
+  drawer.querySelectorAll(".toc-row").forEach(
+    (el) =>
+      (el.onclick = run(async () => {
+        const id = el.dataset.id;
+        let node = null;
+        tocWalk(tocTree, (n) => {
+          if (n.id === id) node = n;
+        });
+        if (!node) return;
+        if (node.page === null) {
+          if (tocExpanded.has(id)) tocExpanded.delete(id);
+          else tocExpanded.add(id);
+          paintToc();
+          return;
+        }
+        closeToc();
+        await go(node.page);
+      })),
+  );
+}
+function updateTocActive() {
+  const drawer = $("#tocDrawer");
+  if (!drawer || drawer.hidden) return;
+  const active = tocActiveId();
+  drawer.querySelectorAll(".toc-row").forEach((el) => {
+    el.classList.toggle("active", el.dataset.id === active);
+  });
+}
+function showToc() {
+  const drawer = $("#tocDrawer");
+  if (!drawer || !tocTree.length) return;
+  if (!drawer.hidden) {
+    closeToc();
+    return;
+  }
+  closeDrawer();
+  $("#popover") && ($("#popover").hidden = true);
+  drawer.hidden = false;
+  $("#drawerBackdrop").hidden = false;
+  paintToc();
+  refreshIcons();
+}
+function closeToc() {
+  const drawer = $("#tocDrawer");
+  if (!drawer || drawer.hidden) return false;
+  drawer.hidden = true;
+  if ($("#drawer").hidden) $("#drawerBackdrop").hidden = true;
+  return true;
+}
+
+/* ── 1.3 invisible full-height edge tap zones ───────────────────────────────
+ * The borders of the reading area turn the page, everywhere from the toolbar to
+ * the shutter, without a visible control and without waking the chrome. A zone
+ * is the whole margin between the screen edge and the paper plus EDGE_REACH px
+ * of the paper itself, so a thumb that lands a little short of the edge still
+ * turns the page — while a deliberate tap further in is a tap on the page.
+ */
+let edgeTapHandledAt = 0;
+let edgePress = null;
+const EDGE_TAP_SLOP = 8;
+const EDGE_TAP_MS = 300;
+// How far a border tap reaches *into* the paper. A thumb that lands a little
+// short of the edge still turns the page; a deliberate tap on the page's own
+// margin is still a tap on the page. 38 px is the ceiling: the page-audio suite
+// taps 40 px inside the paper and expects nothing to happen.
+const EDGE_REACH = 38;
+/**
+ * The paper's box, not the screen's.
+ *
+ * On a phone in the reading room the page sits 78 px in from either edge, so a
+ * zone measured from the screen edge was entirely off the paper: the only way
+ * to turn a page was to hit the black margin or the last few pixels of the
+ * sheet. The zone now runs from the edge of the screen to `EDGE_REACH` px
+ * inside the page on both sides.
+ */
+function visiblePaperBox() {
+  let box = null;
+  for (const el of [$("#leftPage"), $("#rightPage")]) {
+    if (!el || el.hidden || !el.offsetParent) continue;
+    const r = el.getBoundingClientRect();
+    if (!r.width || !r.height) continue;
+    box = box
+      ? {
+          left: Math.min(box.left, r.left),
+          right: Math.max(box.right, r.right),
+        }
+      : { left: r.left, right: r.right };
+  }
+  return box;
+}
+function edgeZoneWidth() {
+  const paper = visiblePaperBox();
+  const inset = paper
+    ? Math.max(0, Math.min(paper.left, innerWidth - paper.right))
+    : 0;
+  // A finger's width of paper, on every screen: 10% of the viewport, never
+  // under half a thumb and never past the ceiling above.
+  const reach = Math.min(
+    EDGE_REACH,
+    Math.max(30, Math.round(innerWidth * 0.1)),
+  );
+  return Math.floor(Math.min(innerWidth / 2 - 1, inset + reach));
+}
+function edgeTapDirection(x) {
+  const zone = edgeZoneWidth();
+  if (x <= zone) return -1;
+  if (x >= innerWidth - zone) return 1;
+  return 0;
+}
+function edgeTapArmed() {
+  if (!edgeTapTurn || !ready || !pdf || turning) return false;
+  if (isScrollMode() || zoom !== 1 || selectionRange || selecting) return false;
+  if (document.body.classList.contains("at-home")) return false;
+  if ($("#dialog")?.open) return false;
+  for (const id of [
+    "#drawer",
+    "#tocDrawer",
+    "#popover",
+    "#focusPanel",
+    "#readerSearch",
+    "#reference",
+    "#selectionMenu",
+    "#selectionActions",
+  ]) {
+    const el = $(id);
+    if (el && !el.hidden) return false;
+  }
+  return true;
+}
+function edgeTapAllowed(event) {
+  if (!edgeTapArmed()) return false;
+  if (!edgeTapDirection(event.clientX)) return false;
+  const target = event.target;
+  if (
+    target?.closest?.(
+      "button, input, textarea, select, label, a, [role='button'], .thumb, #filmstrip, .bottom-panel, .topbar, .rail, .reference, .drawer, .toc-drawer, .popover, dialog, .edge-tab",
+    )
+  )
+    return false;
+  const stage = $("#stage")?.getBoundingClientRect();
+  if (!stage) return false;
+  return event.clientY >= stage.top && event.clientY <= stage.bottom;
+}
+function edgeFlip(dir) {
+  if (!pdf) return;
+  edgeTapHandledAt = Date.now();
+  lastTap = 0;
+  const step = dir > 0 ? (rtl ? -1 : 1) : rtl ? 1 : -1;
+  const target = Math.max(1, Math.min(pdf.numPages, page + step));
+  if (target === page) {
+    toast(dir > 0 ? "You are on the last page." : "You are on the first page.");
+    return;
+  }
+  go(target, true).catch(fail);
+}
+// The listener sits on the room, not on the stage: the stage is inset by the
+// reader's padding, so the outermost strip of the screen — exactly where a
+// border tap lands — never reached a stage listener at all. `edgeTapAllowed()`
+// still confines the tap to the stage's vertical band and away from the chrome.
+const edgeStage = document.querySelector("main") || $("#stage");
+edgeStage?.addEventListener(
+  "pointerdown",
+  (e) => {
+    if (!e.isPrimary) {
+      edgePress = null;
+      return;
+    }
+    edgePress = {
+      id: e.pointerId,
+      x: e.clientX,
+      y: e.clientY,
+      at: Date.now(),
+      moved: false,
+    };
+  },
+  { passive: true },
+);
+edgeStage?.addEventListener(
+  "pointermove",
+  (e) => {
+    if (!edgePress || e.pointerId !== edgePress.id || edgePress.moved) return;
+    if (
+      Math.hypot(e.clientX - edgePress.x, e.clientY - edgePress.y) >
+      EDGE_TAP_SLOP
+    )
+      edgePress.moved = true;
+  },
+  { passive: true },
+);
+edgeStage?.addEventListener(
+  "pointerup",
+  (e) => {
+    const press = edgePress;
+    edgePress = null;
+    if (!press || press.id !== e.pointerId) return;
+    // The page's own handler owns a drag that started on the paper; this one
+    // only ever sees a tap that went nowhere.
+    if (press.moved || Date.now() - press.at > EDGE_TAP_MS) return;
+    // Only the pointerup that *made* the turn is ignored: a new press that
+    // starts after it is a new tap, even if it arrives a millisecond later.
+    if (edgeTapHandledAt >= press.at) return;
+    if (!edgeTapAllowed(e)) return;
+    edgeFlip(edgeTapDirection(e.clientX));
+  },
+  { passive: true },
+);
+edgeStage?.addEventListener(
+  "pointercancel",
+  () => {
+    edgePress = null;
+  },
+  { passive: true },
+);
 let hudTimer;
 function wakeHUD() {
   document.body.classList.remove("hud-idle");
@@ -5639,6 +7073,9 @@ document.addEventListener(
     if (!press || press.id !== e.pointerId) return;
     // A drag, a pinch or a long press is navigation, not a request for chrome.
     if (press.drag || Date.now() - press.at > HUD_TAP_MS) return;
+    // Nor is a tap on a border strip: the page turns under a finger that never
+    // asked to see the toolbar again (1.3).
+    if (edgeTapHandledAt >= press.at) return;
     wakeHUD();
   },
   { passive: true },

@@ -645,6 +645,9 @@ h1 {
   height: 100%;
   width: 13px;
   z-index: 9;
+  /* The clip rail is 13 px of the right border and used to swallow the taps
+     that belong to the edge zone. The tabs themselves stay tappable. */
+  pointer-events: none;
 }
 .edge-tab {
   position: absolute;
@@ -1381,10 +1384,14 @@ textarea {
   border: 0;
 }
 .focus-mode .workspace-header,
-.focus-mode .topbar,
 .focus-mode .bottom-panel,
 .focus-mode .rail {
   display: none;
+}
+/* In focus mode the top bar is a single row of floating buttons pinned to the
+   right; Contents goes to the far left of that row (space-between). */
+.focus-mode .toc-btn {
+  margin-right: auto;
 }
 .focus-mode .shell {
   margin-left: 0;
@@ -1459,9 +1466,6 @@ textarea {
 }
 :root[data-theme="dark"] .annotation {
   mix-blend-mode: screen;
-}
-:root[data-theme="dark"] .preserve-images .page > canvas:first-child {
-  filter: none;
 }
 :root[data-theme="ink"] .page > canvas:first-child,
 :root[data-theme="ink"] #referenceCanvas {
@@ -3223,7 +3227,9 @@ body {
   display: block;
   flex: 0 0 auto;
   border-radius: 3px;
-  background: #fff;
+  /* The page's own paper shows through the themed canvas; a white box behind it
+     drew a bright border around every dark page. */
+  background: transparent;
 }
 .reference-resize {
   position: absolute;
@@ -3287,9 +3293,6 @@ body {
   }
   .selection-actions span {
     display: none;
-  }
-  .reference {
-    max-width: calc(100vw - 20px);
   }
 }
 
@@ -3395,7 +3398,7 @@ body {
 :root {
   --home-art: none;
   --reader-art: none;
-  --art-dim: 0.62;
+  --art-dim: 0.44;
 }
 .home {
   position: relative;
@@ -3545,7 +3548,9 @@ body {
     min-height: 100dvh;
   }
   .focus-mode .book-viewport {
-    padding: 0 4px;
+    /* Edge to edge: 4 px of glass on each side cost a text column real width
+       for nothing. fitSize() measures the stage, so the page still fits. */
+    padding: 0;
   }
   /* One sheet of paper, not a stack of them: the stacked shadows and the spine
      gradient used to eat real millimetres of the text column. */
@@ -3622,4 +3627,411 @@ body {
     min-width: 32px;
     width: 32px;
   }
+}
+
+/* ── 1.2 the unfiltered picture layer ───────────────────────────────────────
+   The page keeps its theme; the pictures found on it are drawn again on top in
+   their own colours. The layer sits above the paper canvas and under
+   everything the reader interacts with. */
+.image-preserve-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  filter: none !important;
+  pointer-events: none;
+  z-index: 0;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.page > .image-preserve-layer {
+  /* Exactly the box of the paper underneath it. */
+  object-fit: fill;
+}
+
+/* ── 1.1 continuous vertical scroll ─────────────────────────────────────────
+   A strip is read by scrolling, so the page box, the fold and the spread are
+   all out of the way: the stack owns the viewport and the slots are the pages. */
+.book-viewport.scroll-mode {
+  display: block;
+  overflow: hidden;
+  padding: 0;
+  align-items: stretch;
+  justify-content: stretch;
+}
+.scroll-stack {
+  position: relative;
+  height: 100%;
+  width: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y pinch-zoom;
+  background: transparent;
+  scrollbar-width: thin;
+  scrollbar-color: #52634b transparent;
+}
+.scroll-stack[hidden] {
+  display: none;
+}
+.scroll-page {
+  position: relative;
+  width: 100%;
+  max-width: min(100%, 860px);
+  margin: 0 auto;
+  background: #f8f5eb;
+  overflow: hidden;
+}
+:root[data-theme="dark"] .scroll-page,
+:root[data-theme="cream"] .scroll-page,
+:root[data-theme="mocha"] .scroll-page,
+:root[data-theme="slate"] .scroll-page {
+  background: #14110e;
+}
+/* A strip has no gap between its panels; a book gets a hairline so two pages
+   never read as one long one. */
+.scroll-stack.strip .scroll-page + .scroll-page,
+body[data-strip="on"] .scroll-page + .scroll-page {
+  margin-top: 0;
+}
+.scroll-page + .scroll-page {
+  margin-top: 2px;
+}
+.scroll-page > canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.scroll-page > .scroll-canvas {
+  z-index: 0;
+}
+.scroll-page > .scroll-highlights {
+  z-index: 1;
+  pointer-events: none;
+}
+.scroll-page > .image-preserve-layer {
+  z-index: 0;
+}
+
+/* ── 1.3 edge tap strips ────────────────────────────────────────────────────
+   Invisible, finger-wide, and never in front of a control: the zones are
+   geometry in the pointer handler, not elements on the page. */
+
+/* ── 1.4 the contents drawer ────────────────────────────────────────────────*/
+.toc-btn {
+  flex: 0 0 auto;
+  margin-right: 6px;
+}
+.toc-btn[hidden] {
+  display: none !important;
+}
+.toc-drawer {
+  position: fixed;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: min(360px, 86vw);
+  max-width: 86vw;
+  background: #1c302a;
+  border-right: 1px solid #ffffff18;
+  box-shadow: 20px 0 80px #0003;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  padding-top: env(safe-area-inset-top);
+}
+.toc-drawer[hidden] {
+  display: none;
+}
+.toc-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 18px 16px 14px;
+  border-bottom: 1px solid var(--line);
+}
+.toc-cover {
+  width: 46px;
+  height: 64px;
+  border-radius: 4px;
+  object-fit: cover;
+  flex: 0 0 auto;
+  box-shadow: 0 6px 16px #0006;
+}
+.toc-cover-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #223a32;
+  color: #9db79c;
+}
+.toc-head-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.toc-book-title {
+  font-size: 13px;
+  line-height: 1.35;
+  color: #eaf1e2;
+  /* Long titles wrap instead of being cut in half. */
+  overflow-wrap: anywhere;
+}
+.toc-meta,
+.toc-place {
+  font-size: 9px;
+  letter-spacing: 1.1px;
+  text-transform: uppercase;
+  color: #8ba38f;
+}
+.toc-progress {
+  height: 3px;
+  border-radius: 2px;
+  background: #ffffff1f;
+  overflow: hidden;
+}
+.toc-progress > span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+.toc-head > .icon-btn {
+  flex: 0 0 auto;
+}
+.toc-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 8px 0 22px;
+}
+.toc-empty {
+  padding: 28px 18px;
+  font-size: 11px;
+  color: #93a894;
+  line-height: 1.7;
+}
+.toc-node {
+  position: relative;
+}
+.toc-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 7px 12px 7px calc(10px + var(--toc-depth, 0) * 14px);
+  font-size: 12px;
+  line-height: 1.45;
+  color: #cfdcc9;
+  cursor: pointer;
+  border-left: 2px solid transparent;
+}
+/* A guide line per level: the tree's shape has to be visible without a mouse. */
+.toc-row::before {
+  content: "";
+  position: absolute;
+  left: calc(10px + var(--toc-depth, 0) * 14px - 7px);
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: #ffffff10;
+  display: var(--toc-guide, block);
+}
+.toc-row:hover,
+.toc-row:focus-visible {
+  background: #ffffff0a;
+}
+.toc-row.active {
+  color: #f3f8ea;
+  background: #d1e8a514;
+  border-left-color: var(--accent);
+}
+.toc-row.is-heading .toc-title {
+  color: #b7c9ae;
+  letter-spacing: 0.3px;
+}
+.toc-twist {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: none;
+  border: 0;
+  color: #9db79c;
+}
+.toc-twist svg {
+  width: 13px;
+  height: 13px;
+}
+.toc-twist.is-leaf {
+  opacity: 0;
+}
+.toc-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  /* Up to three lines of a title, then an ellipsis. */
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.toc-title[data-italic] {
+  font-style: italic;
+}
+.toc-page {
+  flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
+  font-size: 10px;
+  color: #8ea693;
+  padding-left: 8px;
+}
+.toc-row.active .toc-page {
+  color: var(--accent);
+}
+
+/* ── 2.1 the thumbnail shutter ──────────────────────────────────────────────*/
+.film-shutter {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  width: 100%;
+  height: 20px;
+  margin: -3px 0 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: #9db79c;
+  cursor: pointer;
+  touch-action: none;
+}
+.film-shutter-grip {
+  width: 46px;
+  height: 4px;
+  border-radius: 2px;
+  background: #c9dda666;
+}
+.film-shutter svg {
+  width: 14px;
+  height: 14px;
+}
+.film-shutter-up,
+.film-shutter-label {
+  display: none;
+}
+.focus-mode .film-shutter {
+  display: flex;
+}
+/* The collapsed dock is a pull-up tab and nothing else: no strip, no controls,
+   no footer, and under 36 px tall. */
+.focus-mode.film-collapsed .bottom-panel {
+  display: flex;
+  position: fixed;
+  left: 50%;
+  right: auto;
+  transform: translateX(-50%);
+  bottom: max(6px, env(safe-area-inset-bottom));
+  width: fit-content;
+  max-width: 92vw;
+  height: 26px;
+  padding: 0;
+  border: 1px solid #c9dda633;
+  border-bottom: 0;
+  border-radius: 12px 12px 0 0;
+  background: #101916ee;
+  box-shadow: 0 -6px 22px #0007;
+  backdrop-filter: blur(14px);
+  z-index: 30;
+}
+.focus-mode.film-collapsed .bottom-panel .page-controls,
+.focus-mode.film-collapsed .bottom-panel .footer-note,
+.focus-mode.film-collapsed .bottom-panel .filmstrip {
+  display: none;
+}
+.focus-mode.film-collapsed .film-shutter {
+  width: fit-content;
+  height: 26px;
+  margin: 0;
+  padding: 0 13px;
+  gap: 6px;
+}
+.focus-mode.film-collapsed .film-shutter-grip,
+.focus-mode.film-collapsed .film-shutter-down {
+  display: none;
+}
+.focus-mode.film-collapsed .film-shutter-up {
+  display: inline-flex;
+}
+.focus-mode.film-collapsed .film-shutter-label {
+  display: inline;
+  font-size: 10px;
+  letter-spacing: 1px;
+  font-variant-numeric: tabular-nums;
+  color: #c6d1c4;
+}
+
+/* ── 2.2 two grips and a header that still fits ────────────────────────────*/
+.reference-resize-left {
+  right: auto;
+  left: 0;
+  bottom: 0;
+  cursor: nesw-resize;
+  background: linear-gradient(
+    45deg,
+    transparent 52%,
+    #c9dda666 52%,
+    #c9dda666 60%,
+    transparent 60%,
+    transparent 72%,
+    #c9dda666 72%,
+    transparent 80%
+  );
+}
+.reference {
+  display: flex;
+  flex-direction: column;
+  /* A window this narrow stacks its header: the title, the page box and the
+     buttons never fit on one 155 px line, and the overflow used to push the
+     buttons out of the panel. */
+}
+.reference-compact .reference-head {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+.reference-compact .reference-head > strong {
+  order: 1;
+  flex: 1 1 auto;
+}
+.reference-compact .reference-nav {
+  order: 3;
+  margin-left: 0;
+}
+.reference-compact .reference-head > .icon-btn,
+.reference-compact .reference-close {
+  order: 2;
+}
+.reference-compact .reference-grip {
+  margin: -8px 0 -8px -8px;
+}
+.reference-compact .reference-body {
+  padding: 4px;
+}
+.reference .image-preserve-layer {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: auto;
+  height: auto;
+}
+.reference-body {
+  position: relative;
 }

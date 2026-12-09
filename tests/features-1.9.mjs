@@ -1,0 +1,1001 @@
+import assert from "node:assert/strict";
+import { mkdirSync } from "node:fs";
+import { deflateSync } from "node:zlib";
+import { launch } from "./browser.mjs";
+import { PDFDocument, PDFName, PDFNumber, PDFString, rgb } from "pdf-lib";
+mkdirSync("test-results", { recursive: true });
+
+/* ── fixtures ───────────────────────────────────────────────────────────────*/
+
+// A single very tall page, five times over: the shape of a webtoon chapter.
+async function webtoonBook() {
+  const doc = await PDFDocument.create();
+  for (let i = 0; i < 5; i += 1) {
+    const page = doc.addPage([800, 2400]);
+    page.drawRectangle({
+      x: 0,
+      y: 0,
+      width: 800,
+      height: 2400,
+      color: rgb(0.97, 0.96, 0.94),
+    });
+    page.drawText(`panel ${i + 1}`, { x: 60, y: 2280, size: 42 });
+  }
+  return Buffer.from(await doc.save());
+}
+
+// Ordinary pages of three different shapes: no page is a column, so the strip
+// layout must not be chosen for it.
+async function mixedBook() {
+  const doc = await PDFDocument.create();
+  const shapes = [
+    [595, 842],
+    [400, 900],
+    [300, 600],
+  ];
+  Array.from({ length: 10 }, (_, i) => shapes[i % 3]).forEach(([w, h], i) => {
+    const page = doc.addPage([w, h]);
+    page.drawText(`page ${i + 1}`, { x: 40, y: h - 60, size: 18 });
+  });
+  return Buffer.from(await doc.save());
+}
+
+const crcTable = (() => {
+  const table = new Int32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c;
+  }
+  return table;
+})();
+function crc32(buffer) {
+  let c = -1;
+  for (const byte of buffer) c = crcTable[(c ^ byte) & 0xff] ^ (c >>> 8);
+  return (c ^ -1) >>> 0;
+}
+function pngChunk(type, data) {
+  const head = Buffer.alloc(4);
+  head.writeUInt32BE(data.length);
+  const body = Buffer.concat([Buffer.from(type, "ascii"), data]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(body));
+  return Buffer.concat([head, body, crc]);
+}
+/** A 96 × 48 picture: red on the left half, blue on the right. */
+function twoTonePng() {
+  const width = 96,
+    height = 48;
+  const raw = Buffer.alloc((width * 3 + 1) * height);
+  for (let y = 0; y < height; y += 1) {
+    const row = y * (width * 3 + 1);
+    raw[row] = 0;
+    for (let x = 0; x < width; x += 1) {
+      const i = row + 1 + x * 3;
+      if (x < width / 2) {
+        raw[i] = 220;
+        raw[i + 2] = 30;
+      } else {
+        raw[i] = 30;
+        raw[i + 2] = 220;
+      }
+    }
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // truecolour
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", deflateSync(raw)),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+// A dark page with white type and one photograph on it: the case "preserve
+// pictures" was invented for.
+async function photoBook() {
+  const doc = await PDFDocument.create();
+  const image = await doc.embedPng(twoTonePng());
+  const page = doc.addPage([400, 600]);
+  page.drawRectangle({
+    x: 0,
+    y: 0,
+    width: 400,
+    height: 600,
+    color: rgb(0.05, 0.05, 0.06),
+  });
+  page.drawText("NIGHT TEXT", { x: 40, y: 540, size: 24, color: rgb(1, 1, 1) });
+  page.drawImage(image, { x: 40, y: 180, width: 320, height: 160 });
+  const bytes = new Uint8Array(await doc.save());
+  // pdf-lib cannot write an outline, and the far more interesting path is a
+  // book *without* one: this page proves the button stays out of the way.
+  return { bytes: Buffer.from(bytes), password: null };
+}
+
+const JSZip = (await import("jszip")).default;
+function epubWithHeadings() {
+  const epub = new JSZip();
+  epub.file("mimetype", "application/epub+zip", { compression: "STORE" });
+  epub.file(
+    "META-INF/container.xml",
+    '<container><rootfiles><rootfile full-path="OPS/book.opf"/></rootfiles></container>',
+  );
+  epub.file(
+    "OPS/book.opf",
+    '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/"><metadata><dc:title>Hierarchies</dc:title><dc:creator>Test Reader</dc:creator></metadata><manifest><item id="c1" href="one.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="two.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/><itemref idref="c2"/></spine></package>',
+  );
+  const filler = (word) =>
+    Array.from(
+      { length: 26 },
+      (_, i) =>
+        `<p>${word} ${i + 1} — ${"a long line of prose that takes up room on the page. ".repeat(3)}</p>`,
+    ).join("");
+  epub.file(
+    "OPS/one.xhtml",
+    `<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Part One</h1>${filler("alpha")}<h2>Section A</h2>${filler("bravo")}<h3>Detail A1</h3>${filler("charlie")}<h2>Section B</h2>${filler("delta")}</body></html>`,
+  );
+  epub.file(
+    "OPS/two.xhtml",
+    `<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Part Two</h1>${filler("echo")}<h2>Section C</h2>${filler("foxtrot")}</body></html>`,
+  );
+  return epub.generateAsync({ type: "nodebuffer" });
+}
+
+/* ── harness ────────────────────────────────────────────────────────────────*/
+
+const url = process.env.TEST_URL || "http://localhost:5173";
+const browser = await launch();
+const context = await browser.newContext({
+  viewport: { width: 393, height: 830 },
+  isMobile: true,
+  hasTouch: true,
+  deviceScaleFactor: 2,
+});
+await context.addInitScript(() => {
+  try {
+    localStorage.setItem("flipvault.tutorialSeen", "1");
+  } catch {}
+});
+const p = await context.newPage(),
+  errors = [];
+p.on("pageerror", (e) => errors.push(e.message));
+let failures = 0;
+const passes = [];
+const pass = (message) => {
+  passes.push(message);
+  console.log("PASS " + message);
+};
+const check = async (name, fn) => {
+  try {
+    await fn();
+    return true;
+  } catch (error) {
+    failures += 1;
+    console.error("FAIL " + name + "\n" + (error?.stack || error));
+    return false;
+  }
+};
+async function settle(page = p) {
+  await page.waitForFunction(
+    () =>
+      document.querySelector("#loading")?.hidden &&
+      (document.body.classList.contains("at-home") ||
+        document.querySelectorAll(".thumb").length > 0),
+    null,
+    { timeout: 40000 },
+  );
+  await page.waitForTimeout(250);
+  await page.waitForFunction(
+    () => document.querySelector("#loading")?.hidden,
+    null,
+    { timeout: 40000 },
+  );
+}
+/** The reader tools live in a sheet that the reader opens and every action
+ * closes: opening it has to be idempotent for a test to use it twice. */
+async function openTools() {
+  const open = await p.evaluate(
+    () => document.querySelector("#focusPanel").hidden === false,
+  );
+  if (!open) {
+    await p.evaluate(() => document.querySelector("#focusTools").click());
+    await p.waitForFunction(
+      () => document.querySelector("#focusPanel").hidden === false,
+      null,
+      { timeout: 10000 },
+    );
+  }
+}
+async function importBook(name, mimeType, buffer, title) {
+  await p.locator("#pdfFile").setInputFiles({ name, mimeType, buffer });
+  await p.waitForFunction(
+    () => !document.body.classList.contains("at-home"),
+    null,
+    { timeout: 60000 },
+  );
+  await settle();
+  if (title)
+    await p.waitForFunction(
+      (t) => document.querySelector("#bookTitle").textContent === t,
+      title,
+      { timeout: 30000 },
+    );
+}
+const pageNum = () =>
+  p.evaluate(() => Number(document.querySelector("#pageInput").value));
+
+const webtoon = await webtoonBook();
+const mixed = await mixedBook();
+const photo = (await photoBook()).bytes;
+const epub = await epubWithHeadings();
+
+try {
+  await p.goto(url);
+  await settle();
+
+  /* ── 1.1 continuous vertical scroll ─────────────────────────────────── */
+  await importBook("webtoon.pdf", "application/pdf", webtoon);
+  const scroll = await check(
+    "a webtoon opens as a vertical strip",
+    async () => {
+      await p.waitForFunction(
+        () =>
+          document
+            .querySelector("#layout span")
+            .textContent.includes("Vertical scroll"),
+        null,
+        { timeout: 20000 },
+      );
+      assert.equal(
+        await p.evaluate(() =>
+          document
+            .querySelector("#bookViewport")
+            .classList.contains("scroll-mode"),
+        ),
+        true,
+        "the viewport is in scroll mode",
+      );
+      assert.equal(
+        await p.evaluate(() => document.querySelector("#scrollStack").hidden),
+        false,
+        "the stack is on screen",
+      );
+      assert.equal(
+        await p.evaluate(() => document.querySelector("#bookSurface").hidden),
+        true,
+        "the fold surface is out of the way",
+      );
+      const slots = await p.evaluate(
+        () => document.querySelectorAll("#scrollStack .scroll-page").length,
+      );
+      assert.equal(slots, 5, `one slot per page, got ${slots}`);
+      // The first slot has a raster before anything is scrolled.
+      await p.waitForFunction(
+        () =>
+          document.querySelectorAll("#scrollStack canvas.scroll-canvas")
+            .length > 0,
+        null,
+        { timeout: 20000 },
+      );
+      const touch = await p.evaluate(
+        () =>
+          getComputedStyle(document.querySelector("#scrollStack")).touchAction,
+      );
+      assert.match(touch, /pan-y/, "the stack handles vertical pans itself");
+    },
+  );
+  if (scroll) pass("a webtoon opens as a continuous vertical strip");
+
+  if (
+    await check(
+      "scrolling moves the page number and the thumbnails",
+      async () => {
+        await p.evaluate(() => {
+          const stack = document.querySelector("#scrollStack");
+          stack.scrollTop = stack.scrollHeight;
+        });
+        await p.waitForFunction(
+          () => Number(document.querySelector("#pageInput").value) >= 4,
+          null,
+          { timeout: 20000 },
+        );
+        assert.ok((await pageNum()) >= 4, "the reader is not at the end");
+        assert.equal(
+          await p.evaluate(
+            () =>
+              document.querySelector("#filmstrip .thumb.selected")?.dataset
+                .page,
+          ),
+          String(await pageNum()),
+          "the strip follows the reader",
+        );
+        await p.evaluate(() => {
+          const stack = document.querySelector("#scrollStack");
+          stack.scrollTop = 0;
+        });
+        await p.waitForFunction(
+          () => document.querySelector("#pageInput").value === "1",
+          null,
+          { timeout: 20000 },
+        );
+      },
+    )
+  )
+    pass("scrolling moves the page number and the thumbnails");
+
+  if (
+    await check(
+      "the stack keeps a handful of rasters, not one per page",
+      async () => {
+        for (let i = 0; i < 4; i += 1) {
+          await p.evaluate((n) => {
+            const stack = document.querySelector("#scrollStack");
+            const slot = document.querySelector(
+              `.scroll-page[data-page="${n}"]`,
+            );
+            stack.scrollTop = slot.offsetTop;
+          }, 2 + i);
+          await p.waitForTimeout(320);
+        }
+        await p.waitForTimeout(400);
+        const live = await p.evaluate(
+          () =>
+            document.querySelectorAll("#scrollStack canvas.scroll-canvas")
+              .length,
+        );
+        assert.ok(live > 0 && live <= 5, `live rasters: ${live}`);
+      },
+    )
+  )
+    pass("the stack keeps a handful of rasters, not one per page");
+
+  // A mixed book is a book: the automatic layout must not fire.
+  await importBook("shapes.pdf", "application/pdf", mixed, "shapes");
+  if (
+    await check("a mixed-page book keeps its paper pages", async () => {
+      await p.waitForTimeout(600);
+      assert.doesNotMatch(
+        await p.locator("#layout span").textContent(),
+        /Vertical scroll/,
+        "a book of ordinary pages must not become a strip",
+      );
+      assert.equal(
+        await p.evaluate(() => document.querySelector("#scrollStack").hidden),
+        true,
+      );
+      assert.equal(
+        await p.evaluate(() => document.querySelector("#bookSurface").hidden),
+        false,
+      );
+    })
+  )
+    pass("a mixed-page book keeps its paper pages");
+
+  /* ── 1.3 invisible edge tap zones ───────────────────────────────────── */
+  if (
+    await check(
+      "the border strips turn the page without waking the chrome",
+      async () => {
+        // The page controls are hidden under the focus-mode dock on a phone, so
+        // the reader navigates the way a reader does: by tapping a thumbnail.
+        await p.locator('.thumb[data-page="3"]').first().click();
+        await p.waitForFunction(
+          () => document.querySelector("#pageInput").value === "3",
+          null,
+          { timeout: 20000 },
+        );
+        assert.equal(await pageNum(), 3);
+        // The chrome must be asleep before the tap for "no wake" to mean anything.
+        await p.waitForTimeout(4200);
+        assert.equal(
+          await p.evaluate(() => document.body.classList.contains("hud-idle")),
+          true,
+          "the chrome was already awake",
+        );
+        await p.mouse.click(18, 415);
+        await p.waitForFunction(
+          () => document.querySelector("#pageInput").value === "2",
+          null,
+          { timeout: 10000 },
+        );
+        assert.equal(
+          await p.evaluate(() => document.body.classList.contains("hud-idle")),
+          true,
+          "the left border woke the chrome",
+        );
+        await p.waitForTimeout(400);
+        await p.mouse.click(375, 415);
+        await p.waitForFunction(
+          () => document.querySelector("#pageInput").value === "3",
+          null,
+          { timeout: 10000 },
+        );
+        assert.equal(
+          await p.evaluate(() => document.body.classList.contains("hud-idle")),
+          true,
+          "the right border woke the chrome",
+        );
+      },
+    )
+  )
+    pass("the border strips turn the page without waking the chrome");
+
+  if (
+    await check("a tap 40 px in is a tap on the page", async () => {
+      const before = await pageNum();
+      const zoom = await p.evaluate(() =>
+        document.querySelector("#bookSurface").style.getPropertyValue("--zoom"),
+      );
+      await p.mouse.click(40, 415);
+      await p.waitForTimeout(600);
+      assert.equal(await pageNum(), before, "a tap at 40 px turned a page");
+      assert.equal(
+        await p.evaluate(() =>
+          document
+            .querySelector("#bookSurface")
+            .style.getPropertyValue("--zoom"),
+        ),
+        zoom,
+        "a border tap zoomed the page",
+      );
+    })
+  )
+    pass("a tap 40 px in is a tap on the page");
+
+  if (
+    await check("a tap beside the paper turns it too", async () => {
+      // In the reading room the paper is inset: the border zone must start at
+      // the edge of the screen, cross the margin and still reach a little way
+      // into the page, or a thumb that lands just short of the paper does
+      // nothing at all.
+      const wasFocused = await p.evaluate(() =>
+        document.body.classList.contains("focus-mode"),
+      );
+      if (wasFocused) {
+        await p.evaluate(() => document.querySelector("#focus").click());
+        await p.waitForFunction(
+          () => !document.body.classList.contains("focus-mode"),
+          null,
+          { timeout: 10000 },
+        );
+      }
+      await p.waitForTimeout(800);
+      await p.locator('.thumb[data-page="1"]').first().click();
+      await p.waitForFunction(
+        () => document.querySelector("#pageInput").value === "1",
+        null,
+        { timeout: 20000 },
+      );
+      // Measure the paper after the jump: a different page is a different
+      // shape, and the fit moves the paper.
+      await p.waitForTimeout(900);
+      const box = await p.locator("#rightPage").boundingBox();
+      assert.ok(box.x > 40, `the paper is not inset (${box.x} px)`);
+      const mid = box.y + box.height / 2;
+      await p.waitForTimeout(400);
+      // 22 px inside the paper's own right edge counts as the border.
+      await p.mouse.click(box.x + box.width - 22, mid);
+      await p.waitForFunction(
+        () => document.querySelector("#pageInput").value === "2",
+        null,
+        { timeout: 10000 },
+      );
+      // A tap in the black margin beside the paper turns back.
+      await p.mouse.click(box.x - 20, mid);
+      await p.waitForFunction(
+        () => document.querySelector("#pageInput").value === "1",
+        null,
+        { timeout: 10000 },
+      );
+      // 70 px in is the page, not the border.
+      await p.mouse.click(box.x + box.width - 70, mid);
+      await p.waitForTimeout(700);
+      assert.equal(await pageNum(), 1, "a tap on the page turned it");
+      if (wasFocused) {
+        await p.evaluate(() => document.querySelector("#focus").click());
+        await p.waitForFunction(
+          () => document.body.classList.contains("focus-mode"),
+          null,
+          { timeout: 10000 },
+        );
+      }
+    })
+  )
+    pass("a tap beside the paper turns it too");
+
+  if (
+    await check("a border drag still curls the sheet", async () => {
+      const box = await p.locator("#rightPage").boundingBox();
+      await p.mouse.move(box.x + box.width - 3, box.y + box.height * 0.5);
+      await p.mouse.down();
+      await p.waitForTimeout(120);
+      await p.mouse.move(box.x + box.width * 0.4, box.y + box.height * 0.5, {
+        steps: 10,
+      });
+      assert.equal(
+        await p
+          .locator("#curlCanvas")
+          .evaluate((c) => getComputedStyle(c).display),
+        "block",
+        "the fold never started",
+      );
+      await p.mouse.up();
+      await p.waitForTimeout(600);
+    })
+  )
+    pass("a border drag still curls the sheet");
+
+  /* ── 1.2 pictures keep their own colours ────────────────────────────── */
+  await importBook("photo.pdf", "application/pdf", photo);
+  if (
+    await check("a picture on a themed page keeps its colours", async () => {
+      await p.evaluate(() => document.querySelector("#focusTools").click());
+      await p.waitForFunction(
+        () => document.querySelector("#focusPanel").hidden === false,
+      );
+      await p.evaluate(() => document.querySelector("#toolTheme").click());
+      await p.waitForFunction(() => !document.querySelector("#popover").hidden);
+      await p.locator('[data-theme="dark"]').click();
+      await p.waitForTimeout(900);
+      const filter = await p
+        .locator("#pdfCanvas")
+        .evaluate((c) => getComputedStyle(c).filter);
+      assert.match(filter, /invert/, "the paper itself must stay themed");
+      await p.waitForFunction(
+        () => {
+          const layer = document.querySelector("#pdfPreserve");
+          return layer && !layer.hidden && layer.width > 8;
+        },
+        null,
+        { timeout: 20000 },
+      );
+      const sample = await p.evaluate(() => {
+        const layer = document.querySelector("#pdfPreserve");
+        const ctx = layer.getContext("2d");
+        const pick = (fx, fy) => {
+          const d = ctx.getImageData(
+            Math.round(layer.width * fx),
+            Math.round(layer.height * fy),
+            1,
+            1,
+          ).data;
+          return [d[0], d[1], d[2]];
+        };
+        return {
+          filter: getComputedStyle(layer).filter,
+          left: pick(0.25, 0.55),
+          right: pick(0.75, 0.55),
+        };
+      });
+      assert.equal(
+        sample.filter,
+        "none",
+        "the picture layer must not be filtered",
+      );
+      const [r1, g1, b1] = sample.left;
+      assert.ok(
+        r1 > 150 && b1 < 110 && g1 < 110,
+        `left half of the picture is ${sample.left}`,
+      );
+      const [r2, , b2] = sample.right;
+      assert.ok(
+        b2 > 150 && r2 < 110,
+        `right half of the picture is ${sample.right}`,
+      );
+    })
+  )
+    pass("a picture on a themed page keeps its colours");
+
+  if (
+    await check(
+      "turning preservation off themes the whole page again",
+      async () => {
+        await openTools();
+        await p.evaluate(() => document.querySelector("#toolPreserve").click());
+        await p.waitForTimeout(1200);
+        assert.equal(
+          await p.evaluate(() => document.querySelector("#pdfPreserve").hidden),
+          true,
+          "the picture layer is still drawing",
+        );
+        assert.match(
+          await p
+            .locator("#pdfCanvas")
+            .evaluate((c) => getComputedStyle(c).filter),
+          /invert/,
+        );
+        await openTools();
+        await p.evaluate(() => document.querySelector("#toolPreserve").click());
+        await p.waitForTimeout(900);
+      },
+    )
+  )
+    pass("turning preservation off themes the whole page again");
+
+  /* ── 1.4 hierarchical contents ──────────────────────────────────────── */
+  await importBook(
+    "hierarchies.epub",
+    "application/epub+zip",
+    epub,
+    "Hierarchies",
+  );
+  const toc = await check(
+    "an imported book's headings become a contents tree",
+    async () => {
+      await p.waitForFunction(
+        () =>
+          document.querySelector("#tocBtn") &&
+          !document.querySelector("#tocBtn").hidden,
+        null,
+        { timeout: 20000 },
+      );
+      await p.locator("#tocBtn").click();
+      await p.waitForFunction(
+        () => !document.querySelector("#tocDrawer").hidden,
+        null,
+        {
+          timeout: 10000,
+        },
+      );
+      const rows = await p.evaluate(() =>
+        [...document.querySelectorAll("#tocDrawer .toc-row")].map((el) => ({
+          title: el.querySelector(".toc-title").textContent.trim(),
+          page: el.querySelector(".toc-page")?.textContent || "",
+          depth: Number(
+            getComputedStyle(el).getPropertyValue("--toc-depth") || 0,
+          ),
+          active: el.classList.contains("active"),
+        })),
+      );
+      const titles = rows.map((r) => r.title);
+      for (const name of ["Part One", "Section A", "Section B", "Part Two"])
+        assert.ok(
+          titles.includes(name),
+          `missing contents row ${name}: ${titles}`,
+        );
+      // A sub-section starts collapsed: nothing is hidden from the reader that
+      // they did not close themselves, but a deep tree opens a level at a time.
+      await p.evaluate(() => {
+        const row = [...document.querySelectorAll("#tocDrawer .toc-row")].find(
+          (el) =>
+            el.querySelector(".toc-title").textContent.trim() === "Section A",
+        );
+        row.querySelector("[data-twist]").click();
+      });
+      await p.waitForTimeout(250);
+      assert.ok(
+        await p.evaluate(() =>
+          [...document.querySelectorAll("#tocDrawer .toc-row")].some(
+            (el) =>
+              el.querySelector(".toc-title").textContent.trim() === "Detail A1",
+          ),
+        ),
+        "expanding Section A did not reveal its own sub-section",
+      );
+      const detail = await p.evaluate(() => {
+        const row = [...document.querySelectorAll("#tocDrawer .toc-row")].find(
+          (el) =>
+            el.querySelector(".toc-title").textContent.trim() === "Detail A1",
+        );
+        return {
+          depth: Number(
+            getComputedStyle(row).getPropertyValue("--toc-depth") || 0,
+          ),
+          page: row.querySelector(".toc-page")?.textContent || "",
+        };
+      });
+      const part = rows.find((r) => r.title === "Part One");
+      assert.ok(detail.depth > part.depth, "a sub-section must be indented");
+      assert.ok(
+        /^[0-9]+$/.test(detail.page),
+        `page numbers read ${detail.page}`,
+      );
+      // A chapter is open by default, so its sections are visible.
+      assert.ok(
+        rows.some((r) => r.title === "Section C"),
+        "Part Two's own section is missing",
+      );
+      // Collapsing a part hides what is under it.
+      await p.evaluate(() => {
+        const row = [...document.querySelectorAll("#tocDrawer .toc-row")].find(
+          (el) =>
+            el.querySelector(".toc-title").textContent.trim() === "Part Two",
+        );
+        row.querySelector("[data-twist]").click();
+      });
+      await p.waitForTimeout(250);
+      assert.ok(
+        !(await p
+          .locator("#tocDrawer .toc-row")
+          .allTextContents()
+          .then((all) => all.join(" ").includes("Section C"))),
+        "collapsing the part left its section on screen",
+      );
+      // A row jumps, closes the drawer, and becomes the active row.
+      await p.evaluate(() => {
+        const row = [...document.querySelectorAll("#tocDrawer .toc-row")].find(
+          (el) =>
+            el.querySelector(".toc-title").textContent.trim() === "Section A",
+        );
+        row.click();
+      });
+      await p.waitForFunction(
+        () => document.querySelector("#tocDrawer").hidden,
+        null,
+        {
+          timeout: 10000,
+        },
+      );
+      const jumped = await pageNum();
+      const target = Number(rows.find((r) => r.title === "Section A").page);
+      assert.equal(jumped, target, `jumped to ${jumped}, expected ${target}`);
+      await p.locator("#tocBtn").click();
+      await p.waitForFunction(
+        () => !document.querySelector("#tocDrawer").hidden,
+      );
+      assert.equal(
+        await p.evaluate(
+          () =>
+            document.querySelector("#tocDrawer .toc-row.active .toc-title")
+              ?.textContent,
+        ),
+        "Section A",
+        "the current place is not highlighted",
+      );
+      await p.evaluate(() => document.querySelector("#closeToc").click());
+    },
+  );
+  if (toc) pass("an imported book's headings become a contents tree");
+
+  await importBook("shapes.pdf", "application/pdf", mixed, "shapes");
+  if (
+    await check("a book with no contents has no contents button", async () => {
+      await p.waitForTimeout(900);
+      assert.equal(
+        await p.evaluate(() => document.querySelector("#tocBtn").hidden),
+        true,
+        "the Contents button is showing for a book with no map",
+      );
+    })
+  )
+    pass("a book with no contents has no contents button");
+
+  /* ── 2.1 the shutter handle ─────────────────────────────────────────── */
+  if (
+    await check(
+      "the shutter handle shuts the strip and pulls it back",
+      async () => {
+        await p.setViewportSize({ width: 393, height: 830 });
+        await p.waitForTimeout(500);
+        // Focus mode on a phone puts the dock on the page.
+        if (
+          !(await p.evaluate(() =>
+            document.body.classList.contains("focus-mode"),
+          ))
+        ) {
+          await p.evaluate(() => document.querySelector("#focus").click());
+          await p.waitForTimeout(600);
+        }
+        await p.waitForFunction(
+          () => !document.querySelector("#filmstrip").hidden,
+          null,
+          { timeout: 20000 },
+        );
+        const openHeight = await p
+          .locator("#filmShutter")
+          .evaluate((el) => el.getBoundingClientRect().height);
+        assert.ok(openHeight > 8, `the handle is ${openHeight} px tall`);
+        await p.evaluate(() => document.querySelector("#filmShutter").click());
+        await p.waitForFunction(
+          () => document.body.classList.contains("film-collapsed"),
+          null,
+          { timeout: 10000 },
+        );
+        await p.waitForTimeout(500);
+        const tab = await p.evaluate(() => {
+          const panel = document.querySelector(".bottom-panel");
+          const handle = document.querySelector("#filmShutter");
+          const box = panel.getBoundingClientRect();
+          return {
+            height: box.height,
+            width: box.width,
+            handle: handle.getBoundingClientRect(),
+            label: handle.textContent.trim(),
+            stripHidden: document.querySelector("#filmstrip").hidden,
+          };
+        });
+        assert.equal(tab.stripHidden, true);
+        assert.ok(
+          tab.height <= 36,
+          `the collapsed dock is ${tab.height} px tall`,
+        );
+        assert.ok(
+          tab.width < 220,
+          `the collapsed dock is ${Math.round(tab.width)} px wide`,
+        );
+        assert.match(tab.label, /\d+ \/ \d+/, `the tab reads "${tab.label}"`);
+        assert.ok(
+          tab.handle.top >= 0 && tab.handle.bottom <= 830,
+          "the tab hangs off the screen",
+        );
+        // And it opens again from the same handle.
+        await p.evaluate(() => document.querySelector("#filmShutter").click());
+        await p.waitForFunction(
+          () => !document.body.classList.contains("film-collapsed"),
+          null,
+          { timeout: 10000 },
+        );
+        await p.waitForTimeout(500);
+        assert.equal(await p.locator("#filmstrip").isVisible(), true);
+        assert.equal(
+          await p.evaluate(() =>
+            document.body.classList.contains("focus-filmstrip"),
+          ),
+          true,
+        );
+      },
+    )
+  )
+    pass("the shutter handle shuts the strip and pulls it back");
+
+  /* ── 2.2 the reference window ───────────────────────────────────────── */
+  if (
+    await check(
+      "a small reference window keeps all five controls reachable",
+      async () => {
+        await p.evaluate(() => document.querySelector("#focusTools").click());
+        await p.waitForTimeout(250);
+        const openTools = async () => {
+          if (await p.locator("#focusPanel").isVisible()) return;
+          await p.evaluate(() => document.querySelector("#focusTools").click());
+          await p.waitForFunction(
+            () => document.querySelector("#focusPanel").hidden === false,
+          );
+        };
+        await openTools();
+        await p.evaluate(() =>
+          document.querySelector("#toolReference").click(),
+        );
+        await p.waitForFunction(
+          () => !document.querySelector("#reference").hidden,
+          null,
+          {
+            timeout: 20000,
+          },
+        );
+        await p.waitForTimeout(400);
+        // Both grips: shrink to 155 × 170 from the two corners. The pointer
+        // events are dispatched at the grip itself, so the test measures the
+        // resize handlers and not the headless mouse's aim.
+        const drag = async (selector, dx, dy) => {
+          await p.evaluate(
+            ([sel, mx, my]) => {
+              const grip = document.querySelector(sel);
+              const box = grip.getBoundingClientRect();
+              const at = (x, y) => ({
+                bubbles: true,
+                cancelable: true,
+                pointerId: 7,
+                pointerType: "mouse",
+                isPrimary: true,
+                buttons: 1,
+                clientX: x,
+                clientY: y,
+              });
+              grip.setPointerCapture = () => {};
+              grip.releasePointerCapture = () => {};
+              const x0 = box.left + box.width / 2,
+                y0 = box.top + box.height / 2;
+              grip.dispatchEvent(new PointerEvent("pointerdown", at(x0, y0)));
+              for (let i = 1; i <= 12; i += 1)
+                grip.dispatchEvent(
+                  new PointerEvent(
+                    "pointermove",
+                    at(x0 + (mx * i) / 12, y0 + (my * i) / 12),
+                  ),
+                );
+              grip.dispatchEvent(
+                new PointerEvent("pointerup", at(x0 + mx, y0 + my)),
+              );
+            },
+            [selector, dx, dy],
+          );
+          await p.waitForTimeout(200);
+        };
+        let size = await p
+          .locator("#reference")
+          .evaluate((el) => el.getBoundingClientRect());
+        await drag(
+          "#referenceResize",
+          -(size.width - 155),
+          -(size.height - 170),
+        );
+        size = await p
+          .locator("#reference")
+          .evaluate((el) => el.getBoundingClientRect());
+        await drag("#referenceResizeLeft", size.width - 155, size.height - 170);
+        await p.waitForTimeout(200);
+        const state = await p.evaluate(() => {
+          const panel = document.querySelector("#reference");
+          const body = panel.querySelector(".reference-body");
+          const canvas = document.querySelector("#referenceCanvas");
+          const box = panel.getBoundingClientRect(),
+            bodyBox = body.getBoundingClientRect(),
+            canvasBox = canvas.getBoundingClientRect();
+          const controls = {};
+          for (const id of [
+            "refPrev",
+            "refInput",
+            "refNext",
+            "minimizeReference",
+            "closeReference",
+          ]) {
+            const el = panel.querySelector(`#${id}`);
+            const r = el.getBoundingClientRect();
+            const hit = document.elementFromPoint(
+              r.left + r.width / 2,
+              r.top + r.height / 2,
+            );
+            controls[id] = {
+              inside:
+                r.left >= box.left - 1 &&
+                r.right <= box.right + 1 &&
+                r.top >= box.top - 1 &&
+                r.bottom <= box.bottom + 1,
+              onTop: !!hit && (hit === el || el.contains(hit)),
+            };
+          }
+          return {
+            width: box.width,
+            height: box.height,
+            compact: panel.classList.contains("reference-compact"),
+            canvasInside:
+              canvasBox.left >= bodyBox.left - 1 &&
+              canvasBox.right <= bodyBox.right + 1 &&
+              canvasBox.top >= bodyBox.top - 1 &&
+              canvasBox.bottom <= bodyBox.bottom + 1,
+            controls,
+          };
+        });
+        assert.ok(
+          Math.abs(state.width - 155) <= 6,
+          `the window is ${state.width} px wide`,
+        );
+        assert.ok(
+          Math.abs(state.height - 170) <= 6,
+          `the window is ${state.height} px tall`,
+        );
+        assert.equal(state.compact, true, "a 155 px window is not compact");
+        assert.equal(
+          state.canvasInside,
+          true,
+          "the page spills out of its window",
+        );
+        for (const [id, value] of Object.entries(state.controls)) {
+          assert.equal(value.inside, true, `${id} is outside the window`);
+          assert.equal(value.onTop, true, `${id} is covered by something`);
+        }
+        await p.evaluate(() =>
+          document.querySelector("#closeReference").click(),
+        );
+        await p.waitForTimeout(200);
+      },
+    )
+  )
+    pass("a small reference window keeps all five controls reachable");
+
+  if (
+    await check("no uncaught browser errors in the new features", () => {
+      assert.deepEqual(errors, []);
+    })
+  )
+    pass("no uncaught browser errors in the new features");
+} finally {
+  await browser.close();
+}
+
+console.log(`\n${passes.length} PASS, ${failures} FAIL`);
+process.exit(failures ? 1 : 0);

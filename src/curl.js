@@ -113,7 +113,10 @@ export class PageCurl {
     // as a wall-calendar page. Near the spine the vertical travel is bounded by
     // the horizontal one, so the crease keeps its slope.
     const spanX = Math.abs(next.x - this.c.x);
-    const maxDy = Math.max(this.h * 0.12, spanX);
+    // A fold near the spine moves almost horizontally: the crease may lean, but
+    // it may never swing the corner across the page, whatever the page height
+    // happens to be.
+    const maxDy = Math.max(12, spanX * 0.85);
     const dy = next.y - this.c.y;
     if (Math.abs(dy) > maxDy) next.y = this.c.y + Math.sign(dy) * maxDy;
     this.p = next;

@@ -20,7 +20,12 @@ export const ART_RULES = {
 
 const megabytes = (bytes) => `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 
-export function validateArtwork({ width, height, bytes = 0, name = "That image" }) {
+export function validateArtwork({
+  width,
+  height,
+  bytes = 0,
+  name = "That image",
+}) {
   if (!Number.isFinite(width) || !Number.isFinite(height) || !width || !height)
     throw Error("That file is not an image this device can read.");
   if (bytes > ART_RULES.maxBytes)
@@ -115,7 +120,8 @@ export function pickArtwork(
   const chosen = library?.[surface];
   if (!images.length || !chosen) return null;
   // `pin` is the choice the reader just made: rotation is for launches.
-  if (!library.rotate || pin) return images.find((i) => i.id === chosen) || null;
+  if (!library.rotate || pin)
+    return images.find((i) => i.id === chosen) || null;
   const options =
     images.length > 1 ? images.filter((i) => i.id !== previousId) : images;
   return options[Math.floor(Math.random() * options.length)] || null;
@@ -126,6 +132,9 @@ export const EMPTY_LIBRARY = {
   home: null,
   reader: null,
   rotate: false,
+  // How far the artwork is dimmed behind the page. 44% keeps a photograph
+  // readable as a photograph while the paper still leads.
+  dim: 0.44,
 };
 /**
  * What a reader who has never chosen a background gets.
