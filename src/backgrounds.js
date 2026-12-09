@@ -121,4 +121,21 @@ export function pickArtwork(
   return options[Math.floor(Math.random() * options.length)] || null;
 }
 
-export const EMPTY_LIBRARY = { images: [], home: null, reader: null, rotate: false };
+export const EMPTY_LIBRARY = {
+  images: [],
+  home: null,
+  reader: null,
+  rotate: false,
+};
+/**
+ * What a reader who has never chosen a background gets.
+ *
+ * This is a default, not a preference: it is applied only when the library has
+ * never been written at all. Somebody who chose "No background" stored `null`
+ * on purpose, and that must survive every launch.
+ */
+export const DEFAULT_LIBRARY = {
+  ...EMPTY_LIBRARY,
+  home: "builtin-candles",
+  reader: "builtin-desk-oak",
+};

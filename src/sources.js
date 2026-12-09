@@ -280,6 +280,34 @@ const decodeBase64 = (data) => {
 };
 
 /**
+ * A handle the reader is allowed to read right now.
+ *
+ * A File System Access grant can lapse — a reload, a browser restart, a device
+ * that was low on memory. When it is merely "prompt" the browser will ask again,
+ * so ask: a book whose permission expired is still a linked book, and treating
+ * it as deleted sent the reader into a pointless whole-file re-read.
+ */
+async function readableHandle(handle) {
+  if (!handle) throw new SourceUnavailable("missing");
+  let state = null;
+  try {
+    state = await handle.queryPermission?.({ mode: "read" });
+  } catch {
+    /* no permission API on this build: let the read itself answer */
+  }
+  if (!state || state === "granted") return handle;
+  if (state === "denied") throw new SourceUnavailable("permission");
+  let asked = null;
+  try {
+    asked = await handle.requestPermission?.({ mode: "read" });
+  } catch {
+    /* needs a gesture that this call does not have */
+  }
+  if (asked === "granted") return handle;
+  throw new SourceUnavailable("permission");
+}
+
+/**
  * One random-access read from a linked book.
  *
  * On Android this is the plugin's `readRange`, which opens the provider's file
@@ -291,13 +319,11 @@ const decodeBase64 = (data) => {
 export async function readRange(record, offset, length) {
   const reference = referenceOf(record);
   if (reference?.kind === "handle") {
-    const handle = record?.pdfHash ? await handleFor(record.pdfHash) : null;
-    if (!handle) throw new RangeUnavailable("no-handle");
+    if (!record?.pdfHash) throw new RangeUnavailable("no-handle");
+    // A handle whose permission was revoked is a book that needs relinking,
+    // not a provider that cannot seek.
+    const handle = await readableHandle(await handleFor(record.pdfHash));
     try {
-      // A handle whose permission was revoked is a book that needs relinking,
-      // not a provider that cannot seek.
-      const permission = await handle.queryPermission?.({ mode: "read" });
-      if (permission === "denied") throw new SourceUnavailable("permission");
       const file = await handle.getFile();
       return new Uint8Array(
         await file.slice(offset, offset + length).arrayBuffer(),
@@ -331,11 +357,10 @@ export async function sourceSize(record) {
   const reference = referenceOf(record);
   if (keepsCopy(reference)) return record?.data?.byteLength || 0;
   if (reference.kind === "handle") {
-    const handle = record?.pdfHash ? await handleFor(record.pdfHash) : null;
-    if (!handle) throw new SourceUnavailable("missing");
+    const handle = await readableHandle(
+      record?.pdfHash ? await handleFor(record.pdfHash) : null,
+    );
     try {
-      const permission = await handle.queryPermission?.({ mode: "read" });
-      if (permission === "denied") throw new SourceUnavailable("permission");
       return (await handle.getFile()).size;
     } catch (error) {
       if (error instanceof SourceUnavailable) throw error;

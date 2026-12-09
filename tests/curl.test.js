@@ -8,6 +8,15 @@ import {
   settleOffset,
 } from "../src/curl.js";
 
+// Node has no frame loop and no media queries; the sheet needs both. Installing
+// them once keeps every test in this file independent of the test before it.
+if (typeof globalThis.requestAnimationFrame !== "function")
+  globalThis.requestAnimationFrame = () => 0;
+if (typeof globalThis.cancelAnimationFrame !== "function")
+  globalThis.cancelAnimationFrame = () => {};
+if (typeof globalThis.matchMedia !== "function")
+  globalThis.matchMedia = () => ({ matches: false });
+
 /** A canvas that records what was drawn, without needing a browser. */
 function fakeCanvas() {
   const calls = [];
@@ -113,30 +122,49 @@ test("release() runs to completion and clears itself", () => {
   const canvas = fakeCanvas();
   const curl = new PageCurl(canvas);
   const sheet = { width: 400, height: 600 };
-  globalThis.matchMedia = () => ({ matches: false });
+  // The animation clock and the frame queue are process globals: leaving them
+  // patched broke every test that ran after this one.
+  const realMatchMedia = globalThis.matchMedia,
+    realRaf = globalThis.requestAnimationFrame,
+    realCancel = globalThis.cancelAnimationFrame;
   const frames = [];
-  globalThis.requestAnimationFrame = (fn) => {
-    frames.push(fn);
-    return frames.length;
-  };
-  globalThis.cancelAnimationFrame = () => {};
+  try {
+    globalThis.matchMedia = () => ({ matches: false });
+    globalThis.requestAnimationFrame = (fn) => {
+      frames.push(fn);
+      return frames.length;
+    };
+    globalThis.cancelAnimationFrame = () => {};
 
-  assert.equal(curl.begin(sheet, sheet, 500, false, { pageWidth: 340 }), true);
-  assert.equal(canvas.style.width, "680px");
-  let finished = null;
-  curl.release(true, (complete) => (finished = complete), { velocity: -600 });
-  // Drive the animation by hand. Each step schedules the next one, so the queue
-  // is drained from the front with a clock that actually moves: a fixed `now`
-  // means the sheet never arrives and the loop never ends.
-  const started = curl.startedAt || performance.now();
-  for (let i = 0; i < 40 && curl.running; i++) {
-    const frame = frames.shift();
-    if (!frame) break;
-    frame((curl.startedAt || started) + 16 * (i + 1));
+    assert.equal(
+      curl.begin(sheet, sheet, 500, false, { pageWidth: 340 }),
+      true,
+    );
+    assert.equal(canvas.style.width, "680px");
+    let finished = null;
+    curl.release(true, (complete) => (finished = complete), { velocity: -600 });
+    // Drive the animation by hand. Each step schedules the next one, so the
+    // queue is drained from the front with a clock that actually moves: a fixed
+    // `now` means the sheet never arrives and the loop never ends.
+    const started = performance.now();
+    for (let i = 0; i < 40 && curl.running; i++) {
+      const frame = frames.shift();
+      if (!frame) break;
+      frame(started + 16 * (i + 1));
+    }
+    assert.equal(
+      finished,
+      true,
+      "the release should call back with the result",
+    );
+    assert.equal(curl.running, false);
+    assert.ok(SETTLE_OMEGA > 10 && SETTLE_MAX_MS >= 250);
+  } finally {
+    if (realMatchMedia === undefined) delete globalThis.matchMedia;
+    else globalThis.matchMedia = realMatchMedia;
+    globalThis.requestAnimationFrame = realRaf;
+    globalThis.cancelAnimationFrame = realCancel;
   }
-  assert.equal(finished, true, "the release should call back with the result");
-  assert.equal(curl.running, false);
-  assert.ok(SETTLE_OMEGA > 10 && SETTLE_MAX_MS >= 250);
 });
 
 // ─── A2: the fold canvas is placed per direction ────────────────────────────

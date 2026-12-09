@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  DEFAULT_LIBRARY,
+  EMPTY_LIBRARY,
   validateArtwork,
   pickArtwork,
   newArtwork,
@@ -76,4 +78,34 @@ test("rotation picks from the chosen set and avoids repeating the last image", (
   for (let i = 0; i < 40; i++)
     seen.add(pickArtwork(rotatingPool, "reader", null, pool).id);
   assert.deepEqual([...seen].sort(), [builtin.id, uploaded.id].sort());
+});
+
+test("a fresh install gets the built-in reading rooms, a refused one keeps null", () => {
+  // DEFAULT_LIBRARY is a default, not a preference: it only stands in when the
+  // library has never been written. It points at the candlelit stacks in the
+  // library and the oak desk in the reading room, both shipped with the app.
+  assert.equal(DEFAULT_LIBRARY.home, "builtin-candles");
+  assert.equal(DEFAULT_LIBRARY.reader, "builtin-desk-oak");
+  assert.deepEqual(
+    new Set(Object.keys(DEFAULT_LIBRARY)),
+    new Set(Object.keys(EMPTY_LIBRARY)),
+    "a default library must have exactly the shape of a stored one",
+  );
+  assert.deepEqual(DEFAULT_LIBRARY.images, []);
+  assert.equal(DEFAULT_LIBRARY.rotate, false);
+  const home = { id: "builtin-candles" },
+    reader = { id: "builtin-desk-oak" };
+  assert.equal(
+    pickArtwork(DEFAULT_LIBRARY, "home", null, [home, reader]).id,
+    "builtin-candles",
+  );
+  assert.equal(
+    pickArtwork(DEFAULT_LIBRARY, "reader", null, [home, reader]).id,
+    "builtin-desk-oak",
+  );
+  // "No background" is stored as nulls, and a stored null must survive: the
+  // built-in rooms are only reachable through an undefined library.
+  const refused = { ...EMPTY_LIBRARY };
+  assert.equal(pickArtwork(refused, "home", null, [home]), null);
+  assert.equal(pickArtwork({ ...refused, home: null }, "reader", null, [reader]), null);
 });
