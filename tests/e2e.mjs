@@ -29,6 +29,29 @@ const ready = () =>
     },
     { timeout: 30000 },
   );
+/**
+ * Open the book behind the Continue card.
+ *
+ * Boot paints the shelf and only then resumes the last book, so after a reload
+ * `.at-home` can be true for a moment before the reader takes over underneath
+ * the veil. A click that loses that race is not a failure — the app did exactly
+ * what the reader asked — so the click is allowed to be intercepted, and what
+ * the test asserts is where the app ended up.
+ */
+async function continueReading() {
+  await p
+    .locator("#homeContinueButton")
+    .waitFor({ state: "visible", timeout: 20000 });
+  await p
+    .locator("#homeContinueButton")
+    .click({ timeout: 12000 })
+    .catch(() => {});
+  await p.waitForFunction(
+    () => !document.body.classList.contains("at-home"),
+    null,
+    { timeout: 30000 },
+  );
+}
 // Press and hold, exactly like a finger on a word: the reader selects the
 // word under the pointer and keeps the selection mode open for a drag.
 const holdAt = async (x, y, ms = 520) => {
@@ -97,7 +120,9 @@ try {
   await p.locator("#homeContinueButton").click();
   await p.waitForFunction(() => !document.body.classList.contains("at-home"));
   await ready();
-  await p.waitForFunction(() => document.querySelectorAll(".thumb").length === 12);
+  await p.waitForFunction(
+    () => document.querySelectorAll(".thumb").length === 12,
+  );
   assert.equal(await p.locator(".thumb").count(), 12);
   await p.locator("#theme").click();
   assert.equal(await p.locator("#popover").isVisible(), true);
@@ -199,7 +224,11 @@ try {
   const pdfBefore = await p
     .locator("#pdfCanvas")
     .evaluate((c) => c.toDataURL());
-  assert.equal(await p.locator("#selectText").count(), 0, "no select mode button");
+  assert.equal(
+    await p.locator("#selectText").count(),
+    0,
+    "no select mode button",
+  );
   assert.equal(await p.locator("#prev, #next, #more").count(), 0);
   await p.waitForFunction(
     () => document.querySelectorAll("#textLayer span").length > 2,
@@ -208,7 +237,11 @@ try {
   const lastSpan = await p.locator("#textLayer span").last().boundingBox();
   assert.ok(firstSpan && lastSpan, "page text layer exposes selectable runs");
   await holdAt(firstSpan.x + 2, firstSpan.y + firstSpan.height / 2);
-  assert.match(await selectedWords(), /^1 word selected$/, "holding selects one word");
+  assert.match(
+    await selectedWords(),
+    /^1 word selected$/,
+    "holding selects one word",
+  );
   await p.mouse.move(
     lastSpan.x + lastSpan.width - 2,
     lastSpan.y + lastSpan.height / 2,
@@ -234,7 +267,8 @@ try {
   );
   await p.locator("#highlightSelection").click();
   await p.waitForFunction(
-    () => document.querySelectorAll("#highlightLayer .text-highlight").length > 0,
+    () =>
+      document.querySelectorAll("#highlightLayer .text-highlight").length > 0,
   );
   await p.waitForTimeout(600);
   assert.equal((await state()).textHighlights[2].length, 1);
@@ -288,8 +322,8 @@ try {
     (await p.locator("#searchStatus").textContent()).split(" of ")[1],
   );
   assert.ok(searchCount > 0);
-  await p.waitForFunction(
-    () => document.querySelector("#searchLayer .search-rect.current"),
+  await p.waitForFunction(() =>
+    document.querySelector("#searchLayer .search-rect.current"),
   );
   const hitGeometry = await p.evaluate(() => {
     const current = document.querySelector("#searchLayer .search-rect.current");
@@ -297,7 +331,8 @@ try {
       document.querySelector("#textLayer"),
       NodeFilter.SHOW_TEXT,
     );
-    let node, range = null;
+    let node,
+      range = null;
     while ((node = walker.nextNode())) {
       const index = node.nodeValue.toLowerCase().indexOf("attention");
       if (index >= 0) {
@@ -376,7 +411,8 @@ try {
   await pageNum(9);
   await p.waitForFunction(
     () =>
-      document.querySelector("#filmstrip .thumb.selected")?.dataset.page === "9",
+      document.querySelector("#filmstrip .thumb.selected")?.dataset.page ===
+      "9",
     null,
     { timeout: 10000 },
   );
@@ -387,7 +423,10 @@ try {
       const thumb = strip.querySelector(".thumb.selected");
       const s = strip.getBoundingClientRect(),
         t = thumb.getBoundingClientRect();
-      return { page: thumb.dataset.page, visible: t.left >= s.left - 1 && t.right <= s.right + 1 };
+      return {
+        page: thumb.dataset.page,
+        visible: t.left >= s.left - 1 && t.right <= s.right + 1,
+      };
     }),
     { page: "9", visible: true },
     "the thumbnail strip highlights and shows the current page",
@@ -437,7 +476,7 @@ try {
     "on",
     "a built-in desk is painted behind the pages",
   );
-  const artwork = (await p.evaluate(async () => {
+  const artwork = await p.evaluate(async () => {
     const canvas = document.createElement("canvas");
     canvas.width = 1200;
     canvas.height = 1800;
@@ -445,21 +484,26 @@ try {
     ctx.fillStyle = "#16302a";
     ctx.fillRect(0, 0, 1200, 1800);
     ctx.fillStyle = "#d7e6b8";
-    for (let i = 0; i < 30; i++) ctx.fillRect(40 + i * 38, 500 + Math.sin(i) * 180, 14, 700);
-    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+    for (let i = 0; i < 30; i++)
+      ctx.fillRect(40 + i * 38, 500 + Math.sin(i) * 180, 14, 700);
+    const blob = await new Promise((resolve) =>
+      canvas.toBlob(resolve, "image/png"),
+    );
     const bytes = new Uint8Array(await blob.arrayBuffer());
     let binary = "";
     for (let i = 0; i < bytes.length; i += 0x8000)
       binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
     return btoa(binary);
-  }));
+  });
   await p.locator("#artworkFile").setInputFiles({
     name: "night-garden.png",
     mimeType: "image/png",
     buffer: Buffer.from(artwork, "base64"),
   });
   await p.waitForFunction(
-    () => document.querySelectorAll("#backgroundGrid .background-tile").length === 4,
+    () =>
+      document.querySelectorAll("#backgroundGrid .background-tile").length ===
+      4,
     null,
     { timeout: 15000 },
   );
@@ -521,30 +565,34 @@ try {
   );
   await p.locator("#artworkRotate").uncheck();
   await p.waitForFunction(
-    () => /will stay put/.test(document.querySelector("#toast").textContent || ""),
+    () =>
+      /will stay put/.test(document.querySelector("#toast").textContent || ""),
     null,
     { timeout: 10000 },
   );
   // An image too small for a full-screen background is refused.
-  const tiny = (await p.evaluate(async () => {
+  const tiny = await p.evaluate(async () => {
     const canvas = document.createElement("canvas");
     canvas.width = 240;
     canvas.height = 240;
     canvas.getContext("2d").fillRect(0, 0, 240, 240);
-    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+    const blob = await new Promise((resolve) =>
+      canvas.toBlob(resolve, "image/png"),
+    );
     const bytes = new Uint8Array(await blob.arrayBuffer());
     let binary = "";
     for (let i = 0; i < bytes.length; i += 0x8000)
       binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
     return btoa(binary);
-  }));
+  });
   await p.locator("#artworkFile").setInputFiles({
     name: "too-small.png",
     mimeType: "image/png",
     buffer: Buffer.from(tiny, "base64"),
   });
   await p.waitForFunction(
-    () => /at least 800/.test(document.querySelector("#toast").textContent || ""),
+    () =>
+      /at least 800/.test(document.querySelector("#toast").textContent || ""),
     null,
     { timeout: 10000 },
   );
@@ -633,7 +681,9 @@ try {
   });
   await p.waitForTimeout(500);
   assert.equal(
-    await p.locator("#bookSurface").evaluate((el) => el.style.getPropertyValue("--zoom")),
+    await p
+      .locator("#bookSurface")
+      .evaluate((el) => el.style.getPropertyValue("--zoom")),
     "2",
     "double-tap zooms in",
   );
@@ -663,18 +713,24 @@ try {
         { x: cx + to, y: cy, id: 2 },
       ],
     });
-    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchEnd",
+      touchPoints: [],
+    });
     await p.waitForTimeout(500);
   };
   await pinch(30, 60);
-  assert.ok(
-    (await readZoom()) > 2,
-    "pinching zooms in without zoom buttons",
-  );
+  assert.ok((await readZoom()) > 2, "pinching zooms in without zoom buttons");
   await p.mouse.dblclick(center.x, center.y, { delay: 80 });
   await p.waitForTimeout(500);
-  assert.equal(await readZoom(), 1, "double-tapping again returns the page to fit");
-  console.log("PASS double-tap and multi-touch pinch zoom without zoom buttons");
+  assert.equal(
+    await readZoom(),
+    1,
+    "double-tapping again returns the page to fit",
+  );
+  console.log(
+    "PASS double-tap and multi-touch pinch zoom without zoom buttons",
+  );
   await p.locator("#focus").click();
   assert.equal(await p.locator("#exitFocus").isVisible(), true);
   assert.equal(await p.locator("#focusTools").isVisible(), true);
@@ -733,7 +789,12 @@ try {
         if (rect.bottom < 8 || rect.top > innerHeight - 8) continue;
         if (overlaps(rect)) continue;
         if (!widest || rect.width > widest.width)
-          widest = { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+          widest = {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+          };
       }
       return widest;
     });
@@ -806,7 +867,11 @@ try {
     })
     .then((handle) => handle.jsonValue())
     .catch(() => "");
-  assert.equal(clipboardText, copiedPassage, "Copy puts the selection on the clipboard");
+  assert.equal(
+    clipboardText,
+    copiedPassage,
+    "Copy puts the selection on the clipboard",
+  );
   await p.evaluate(() => {
     window.__sharedSelection = null;
     navigator.share = async (payload) => {
@@ -821,7 +886,11 @@ try {
     })
     .then((handle) => handle.jsonValue())
     .catch(() => "");
-  assert.equal(sharedText, copiedPassage, "Share hands the selection to Android");
+  assert.equal(
+    sharedText,
+    copiedPassage,
+    "Share hands the selection to Android",
+  );
   await p.evaluate(() => {
     window.__translatedUrl = "";
     window.open = (url) => (window.__translatedUrl = url);
@@ -890,7 +959,10 @@ try {
     false,
     "the thumbnail toggle hides the strip",
   );
-  assert.equal(await p.locator("#toolFilmstrip").getAttribute("aria-pressed"), "false");
+  assert.equal(
+    await p.locator("#toolFilmstrip").getAttribute("aria-pressed"),
+    "false",
+  );
   await p.locator("#toolFilmstrip").click();
   assert.equal(await p.locator("#filmstrip").isVisible(), true);
   await p.locator("#minimizeFocusTools").click();
@@ -1134,12 +1206,19 @@ try {
   // Leave the app on the shelf, then relaunch. (A reload straight out of the
   // reader deliberately resumes that book, so the library has to be the last
   // screen for this to be a launch-at-the-shelf check.)
-  if (await p.locator("#library").isVisible().catch(() => false)) {
+  if (
+    await p
+      .locator("#library")
+      .isVisible()
+      .catch(() => false)
+  ) {
     await p.locator("#library").click();
   } else {
     if (await p.locator("#focusPanel").isHidden())
       await p.locator("#focusTools").click();
-    await p.waitForFunction(() => !document.querySelector("#focusPanel").hidden);
+    await p.waitForFunction(
+      () => !document.querySelector("#focusPanel").hidden,
+    );
     await p.locator("#toolHome").click();
   }
   await p.waitForFunction(() => document.body.classList.contains("at-home"));
@@ -1150,12 +1229,8 @@ try {
     true,
     "a fresh launch opens the library home screen",
   );
-  assert.equal(await p.locator("#homeGrid .home-book").count() > 0, true);
-  await p
-    .locator("#homeContinueButton")
-    .waitFor({ state: "visible", timeout: 20000 });
-  await p.locator("#homeContinueButton").click();
-  await p.waitForFunction(() => !document.body.classList.contains("at-home"));
+  assert.equal((await p.locator("#homeGrid .home-book").count()) > 0, true);
+  await continueReading();
   await ready();
   assert.equal(
     await p
@@ -1226,10 +1301,7 @@ try {
     // An offline reload resumes the book it was reading; if the shelf shows
     // first, the continue card opens the same book.
     if (await p.evaluate(() => document.body.classList.contains("at-home"))) {
-      await p
-        .locator("#homeContinueButton")
-        .waitFor({ state: "visible", timeout: 20000 });
-      await p.locator("#homeContinueButton").click();
+      await continueReading();
     }
     await p.waitForFunction(
       () => document.querySelector("#bookTitle").textContent === "hindi-notes",

@@ -38,14 +38,21 @@ const check = async (name, fn) => {
 };
 
 const url = process.env.TEST_URL || "http://localhost:5173";
-const settle = (target) =>
-  target.waitForFunction(
+const settle = async (target) => {
+  await target.waitForFunction(
     () => document.querySelector("#loading")?.hidden,
     null,
-    {
-      timeout: 40000,
-    },
+    { timeout: 40000 },
   );
+  // The veil is a full-screen overlay raised again while a book opens, so one
+  // "hidden" proves nothing: wait until it stays down.
+  await target.waitForTimeout(250);
+  await target.waitForFunction(
+    () => document.querySelector("#loading")?.hidden,
+    null,
+    { timeout: 40000 },
+  );
+};
 
 const browser = await launch();
 const context = await browser.newContext({
