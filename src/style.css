@@ -1724,8 +1724,10 @@ textarea {
   }
   .topbar {
     height: calc(61px + env(safe-area-inset-top));
-    padding: env(safe-area-inset-top) 18px 0;
-    gap: 10px;
+    /* A phone has room for the mark, the icons and the import button — not for
+       the gutter a desktop rail can afford. */
+    padding: env(safe-area-inset-top) 12px 0;
+    gap: 8px;
   }
   .wordmark {
     font-size: 18px;
@@ -1738,11 +1740,13 @@ textarea {
     display: none;
   }
   .top-actions {
-    gap: 18px;
+    gap: 8px;
   }
+  /* The status text is what pushed "Saved on device" and the import button off
+     the right edge of a 360–393 px phone. The shield and its dot say the same
+     thing in 15 px. */
   .vault-pill span {
-    display: inline;
-    font-size: 9px;
+    display: none;
   }
   .vault-pill b {
     margin-left: 6px;
@@ -2063,6 +2067,7 @@ textarea {
 :root[data-background] .reader-toolbar,
 :root[data-background] .studio,
 :root[data-background] .drawer,
+:root[data-background] .toc-drawer,
 :root[data-background] .popover,
 :root[data-background] dialog,
 :root[data-background] .reference {
@@ -2723,6 +2728,12 @@ body {
   display: none !important;
 }
 .at-home #focusPanel {
+  display: none !important;
+}
+/* Paperclips and Contents belong to a book: on the shelf they were two stray
+   icons in a bar that already carries an import button. */
+.at-home #clipsTop,
+.at-home #tocBtn {
   display: none !important;
 }
 .home-hero-actions {
@@ -3724,6 +3735,18 @@ body[data-strip="on"] .scroll-page + .scroll-page {
 .toc-btn {
   flex: 0 0 auto;
   margin-right: 6px;
+  /* The button is a sibling of .top-actions, not a child of it, so the pill
+     styling the other top icons get has to be repeated here. */
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  color: #c3d3c0;
+  border: 1px solid #ffffff14;
+  background: #ffffff08;
+}
+.toc-btn:hover {
+  color: var(--accent);
+  border-color: #c9dda63d;
 }
 .toc-btn[hidden] {
   display: none !important;

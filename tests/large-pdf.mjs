@@ -32,7 +32,12 @@ try {
   );
   // The guided tour is shown right after the library paints; dismiss it.
   for (let attempt = 0; attempt < 40; attempt++) {
-    if (await page.locator("#tutorialSkip").isVisible().catch(() => false)) {
+    if (
+      await page
+        .locator("#tutorialSkip")
+        .isVisible()
+        .catch(() => false)
+    ) {
       await page.locator("#tutorialSkip").click();
       await page.waitForFunction(() => !document.querySelector("#dialog").open);
       break;
@@ -62,10 +67,17 @@ try {
   });
   await page.waitForFunction(
     () =>
-      document.querySelectorAll(".thumb").length === 1000 &&
+      document.querySelectorAll("#filmstrip .thumb").length > 0 &&
+      document.querySelectorAll("#filmstrip .thumb").length <= 200 &&
       document.querySelector("#loading").hidden,
     undefined,
     { timeout: 30000 },
+  );
+  // A thousand buttons built synchronously was the freeze this window removes:
+  // the strip holds at most 160 of them, around the page being read.
+  assert.ok(
+    (await page.locator("#filmstrip .thumb").count()) <= 200,
+    "the filmstrip is not windowed",
   );
   for (const n of [500, 1000, 1]) {
     await page.locator("#focusTools").click();
@@ -84,6 +96,19 @@ try {
         .evaluate((c) => c.width * c.height <= 4500000 + 10000),
     );
     assert.ok((await page.locator("canvas").count()) <= 6);
+    // Wherever the reader lands, the strip follows and marks that page.
+    assert.equal(
+      await page
+        .locator("#filmstrip .thumb.selected")
+        .first()
+        .getAttribute("data-page"),
+      String(n),
+      `the strip did not follow to page ${n}`,
+    );
+    assert.ok(
+      (await page.locator("#filmstrip .thumb").count()) <= 200,
+      "the strip grew past its window",
+    );
   }
   assert.deepEqual(errors, []);
   console.log(

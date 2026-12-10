@@ -62,8 +62,8 @@ function pngChunk(type, data) {
   crc.writeUInt32BE(crc32(body));
   return Buffer.concat([head, body, crc]);
 }
-/** A 96 × 48 picture: red on the left half, blue on the right. */
-function twoTonePng() {
+/** A 96 × 48 picture: one colour on the left half, another on the right. */
+function twoTonePng(left = [220, 0, 30], right = [30, 0, 220]) {
   const width = 96,
     height = 48;
   const raw = Buffer.alloc((width * 3 + 1) * height);
@@ -72,13 +72,10 @@ function twoTonePng() {
     raw[row] = 0;
     for (let x = 0; x < width; x += 1) {
       const i = row + 1 + x * 3;
-      if (x < width / 2) {
-        raw[i] = 220;
-        raw[i + 2] = 30;
-      } else {
-        raw[i] = 30;
-        raw[i + 2] = 220;
-      }
+      const [r, g, b] = x < width / 2 ? left : right;
+      raw[i] = r;
+      raw[i + 1] = g;
+      raw[i + 2] = b;
     }
   }
   const ihdr = Buffer.alloc(13);
@@ -115,6 +112,84 @@ async function photoBook() {
   return { bytes: Buffer.from(bytes), password: null };
 }
 
+/** A 200 × 300 scan: white paper, black rules of type, a coloured margin. */
+function textbookPng() {
+  const width = 200,
+    height = 300,
+    raw = Buffer.alloc((width * 3 + 1) * height);
+  for (let y = 0; y < height; y += 1) {
+    const row = y * (width * 3 + 1);
+    raw[row] = 0;
+    for (let x = 0; x < width; x += 1) {
+      const i = row + 1 + x * 3;
+      const margin = x < 14 || x >= width - 14;
+      // Wide rules every twentieth row: the look of a dense page of type.
+      const line = !margin && x > 26 && x < width - 26 && y % 20 < 6;
+      const [r, g, b] = margin
+        ? [200, 90, 40]
+        : line
+          ? [30, 30, 34]
+          : [252, 251, 248];
+      raw[i] = r;
+      raw[i + 1] = g;
+      raw[i + 2] = b;
+    }
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", deflateSync(raw)),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+// Three pages, three answers for the preserve layer: a photograph on a dark
+// page (keep), a page of type alone (nothing to keep), and a scanned textbook
+// page whose tint is paper, not a picture (keep the paper dark).
+async function ghostBook() {
+  const doc = await PDFDocument.create();
+  const photo = await doc.embedPng(twoTonePng());
+  const textbook = await doc.embedPng(textbookPng());
+  const one = doc.addPage([400, 600]);
+  one.drawRectangle({
+    x: 0,
+    y: 0,
+    width: 400,
+    height: 600,
+    color: rgb(0.06, 0.06, 0.07),
+  });
+  one.drawText("NIGHT ONE", { x: 40, y: 550, size: 22, color: rgb(1, 1, 1) });
+  one.drawImage(photo, { x: 50, y: 380, width: 300, height: 140 });
+  const two = doc.addPage([400, 600]);
+  two.drawText("page two, type alone", { x: 40, y: 550, size: 18 });
+  const three = doc.addPage([400, 600]);
+  three.drawImage(textbook, { x: 0, y: 0, width: 400, height: 600 });
+  return Buffer.from(await doc.save());
+}
+
+// The same dark page with a *different* photograph: if anything from the last
+// book survives on the stage, this is where it shows.
+async function greenBook() {
+  const doc = await PDFDocument.create();
+  const image = await doc.embedPng(twoTonePng([30, 200, 60], [240, 220, 40]));
+  const page = doc.addPage([400, 600]);
+  page.drawRectangle({
+    x: 0,
+    y: 0,
+    width: 400,
+    height: 600,
+    color: rgb(0.06, 0.06, 0.07),
+  });
+  page.drawText("NIGHT TWO", { x: 40, y: 550, size: 22, color: rgb(1, 1, 1) });
+  page.drawImage(image, { x: 50, y: 380, width: 300, height: 140 });
+  return Buffer.from(await doc.save());
+}
+
 const JSZip = (await import("jszip")).default;
 function epubWithHeadings() {
   const epub = new JSZip();
@@ -146,7 +221,9 @@ function epubWithHeadings() {
 
 /* ── harness ────────────────────────────────────────────────────────────────*/
 
-const url = process.env.TEST_URL || "http://localhost:5173";
+const base = process.env.TEST_URL || "http://localhost:5173";
+// The debug handles are opt-in: a shipped build carries no test surface.
+const url = base + (base.includes("?") ? "&" : "?") + "debug=1";
 const browser = await launch();
 const context = await browser.newContext({
   viewport: { width: 393, height: 830 },
@@ -226,10 +303,34 @@ async function importBook(name, mimeType, buffer, title) {
 }
 const pageNum = () =>
   p.evaluate(() => Number(document.querySelector("#pageInput").value));
+/** Put the reader in the dark theme through the toolbar, as a reader would. */
+async function darkTheme() {
+  const inFocus = await p.evaluate(() =>
+    document.body.classList.contains("focus-mode"),
+  );
+  if (!inFocus) {
+    await p.evaluate(() => document.querySelector("#focus").click());
+    await p.waitForTimeout(400);
+  }
+  if (await p.evaluate(() => document.querySelector("#focusPanel").hidden))
+    await p.evaluate(() => document.querySelector("#focusTools").click());
+  await p.waitForFunction(
+    () => document.querySelector("#focusPanel").hidden === false,
+    null,
+    { timeout: 10000 },
+  );
+  await p.evaluate(() => document.querySelector("#toolTheme").click());
+  await p.waitForFunction(() => !document.querySelector("#popover").hidden);
+  // The document element carries data-theme too, so the menu item is spelled out.
+  await p.locator('#popover [data-theme="dark"]').click();
+  await p.waitForTimeout(800);
+}
 
 const webtoon = await webtoonBook();
 const mixed = await mixedBook();
 const photo = (await photoBook()).bytes;
+const ghost = await ghostBook();
+const green = await greenBook();
 const epub = await epubWithHeadings();
 
 try {
@@ -986,6 +1087,451 @@ try {
     )
   )
     pass("a small reference window keeps all five controls reachable");
+
+  /* ── 2.4 the collapsed counter ──────────────────────────────────────── */
+  if (
+    await check("the collapsed shutter counts the pages it turns", async () => {
+      await importBook("mixed.pdf", "application/pdf", mixed);
+      const inFocus = await p.evaluate(() =>
+        document.body.classList.contains("focus-mode"),
+      );
+      if (!inFocus) {
+        await p.evaluate(() => document.querySelector("#focus").click());
+        await p.waitForTimeout(600);
+      }
+      await p.waitForFunction(
+        () => !document.querySelector("#filmstrip").hidden,
+        null,
+        { timeout: 20000 },
+      );
+      if (
+        !(await p.evaluate(() =>
+          document.body.classList.contains("film-collapsed"),
+        ))
+      )
+        await p.evaluate(() => document.querySelector("#filmShutter").click());
+      await p.waitForFunction(
+        () => document.body.classList.contains("film-collapsed"),
+        null,
+        { timeout: 10000 },
+      );
+      const read = () =>
+        p.evaluate(() =>
+          document
+            .querySelector("#filmShutter .film-shutter-label")
+            ?.textContent.trim(),
+        );
+      await p.evaluate(() => window.__flipvault.go(4));
+      await p.waitForFunction(
+        () =>
+          document.querySelector("#pageInput").value === "4" &&
+          document.querySelector("#loading").hidden,
+        null,
+        { timeout: 20000 },
+      );
+      await p.waitForTimeout(400);
+      // The strip is shut, so the only way to know where you are is the tab.
+      assert.equal(await read(), `4 / 10`, `the tab reads ${await read()}`);
+      await p.evaluate(() => window.__flipvault.go(7));
+      await p.waitForFunction(
+        () =>
+          document.querySelector("#pageInput").value === "7" &&
+          document.querySelector("#loading").hidden,
+        null,
+        { timeout: 20000 },
+      );
+      await p.waitForTimeout(400);
+      assert.equal(await read(), "7 / 10");
+      // And the strip's own selection agrees when it opens again.
+      await p.evaluate(() => document.querySelector("#filmShutter").click());
+      await p.waitForFunction(
+        () => !document.body.classList.contains("film-collapsed"),
+        null,
+        { timeout: 10000 },
+      );
+      await p.waitForTimeout(300);
+      assert.equal(
+        await p.evaluate(
+          () =>
+            document.querySelector("#filmstrip .thumb.selected")?.dataset.page,
+        ),
+        "7",
+      );
+    })
+  )
+    pass("the collapsed shutter counts the pages it turns");
+
+  /* ── 2.1 jumping in a scroll book ───────────────────────────────────── */
+  if (
+    await check(
+      "a jump in a scroll book scrolls, it does not rebuild",
+      async () => {
+        await importBook("webtoon.pdf", "application/pdf", webtoon);
+        await p.waitForFunction(
+          () => document.querySelector("#scrollStack").hidden === false,
+          null,
+          { timeout: 20000 },
+        );
+        await p.waitForTimeout(600);
+        await p.evaluate(() => window.__flipvault.go(4));
+        await p.waitForFunction(
+          () =>
+            document.querySelector("#pageInput").value === "4" &&
+            document.querySelector("#loading").hidden,
+          null,
+          { timeout: 20000 },
+        );
+        await p.waitForTimeout(600);
+        const jumped = await p.evaluate(() => {
+          const stack = document.querySelector("#scrollStack");
+          const pages = [...stack.querySelectorAll(".scroll-page")];
+          const slot = pages.find((el2) => el2.dataset.page === "4");
+          return {
+            scrollTop: stack.scrollTop,
+            offset: slot?.offsetTop ?? -1,
+            pages: pages.length,
+          };
+        });
+        // A stack that ignored the jump sat at the top of page one; the stack
+        // that honours it is scrolled to the page it was asked for.
+        assert.ok(
+          jumped.scrollTop > 100,
+          `the stack did not scroll (top ${jumped.scrollTop})`,
+        );
+        assert.ok(
+          Math.abs(jumped.scrollTop - jumped.offset) < 120,
+          `page 4 starts at ${jumped.offset}, the stack is at ${jumped.scrollTop}`,
+        );
+        assert.equal(jumped.pages, 5);
+        // A raster wider than a few hundred pixels: a column is drawn at the
+        // width of the column, not at the height of a sheet of paper.
+        // A released slot keeps a 1 × 1 canvas: only the live rasters count.
+        const widths = await p.evaluate(() =>
+          [...document.querySelectorAll("#scrollStack canvas")]
+            .map((c) => c.width)
+            .filter((w) => w > 1),
+        );
+        assert.ok(widths.length > 0);
+        assert.ok(
+          widths.every((w) => w >= 380),
+          `column rasters are ${widths.join(", ")} px wide`,
+        );
+        // Re-theming repaints the live slots instead of throwing the stack away.
+        // The slot the reader is looking at must survive the theme change.
+        await p.evaluate(() => {
+          document
+            .querySelector('#scrollStack .scroll-page[data-page="4"]')
+            .setAttribute("data-probe", "kept");
+        });
+        await darkTheme();
+        const after = await p.evaluate(() => {
+          const stack = document.querySelector("#scrollStack");
+          const slot = stack.querySelector('[data-probe="kept"]');
+          const canvas = slot?.querySelector(".scroll-canvas");
+          return {
+            kept: !!slot,
+            pages: stack.querySelectorAll(".scroll-page").length,
+            filter: canvas ? canvas.style.filter : "",
+            top: stack.scrollTop,
+          };
+        });
+        assert.equal(after.kept, true, "the stack was rebuilt for a theme");
+        assert.equal(after.pages, 5);
+        assert.match(after.filter, /invert/, "the slot was not re-themed");
+        assert.ok(
+          after.top > 100,
+          "the theme change threw the reader to the top",
+        );
+      },
+    )
+  )
+    pass("a jump in a scroll book scrolls, it does not rebuild");
+
+  /* ── 2.3 one border tap, one page ───────────────────────────────────── */
+  if (
+    await check(
+      "one tap on the outer edge turns exactly one page",
+      async () => {
+        await importBook("mixed.pdf", "application/pdf", mixed);
+        await p.evaluate(() => window.__flipvault.go(6));
+        await p.waitForFunction(
+          () =>
+            document.querySelector("#pageInput").value === "6" &&
+            document.querySelector("#loading").hidden,
+          null,
+          { timeout: 20000 },
+        );
+        // The chrome sleeps, so a wake is visible as well as a double turn.
+        await p.waitForTimeout(4200);
+        assert.equal(
+          await p.evaluate(() => document.body.classList.contains("hud-idle")),
+          true,
+        );
+        await p.mouse.click(8, 415);
+        await p.waitForTimeout(1500);
+        assert.equal(
+          await pageNum(),
+          5,
+          "the left border tap turned two pages",
+        );
+        assert.equal(
+          await p.evaluate(() => document.body.classList.contains("hud-idle")),
+          true,
+          "the left border woke the chrome",
+        );
+        await p.waitForTimeout(4200);
+        await p.mouse.click(388, 415);
+        await p.waitForTimeout(1500);
+        assert.equal(
+          await pageNum(),
+          6,
+          "the right border tap turned two pages",
+        );
+      },
+    )
+  )
+    pass("one tap on the outer edge turns exactly one page");
+
+  /* ── 1.2 the stage holds one book at a time ─────────────────────────── */
+  if (
+    await check(
+      "turning the page takes the last page's pictures with it",
+      async () => {
+        await importBook("ghost.pdf", "application/pdf", ghost);
+        await darkTheme();
+        await p.waitForFunction(
+          () => {
+            const layer = document.querySelector("#pdfPreserve");
+            return layer && !layer.hidden && layer.width > 8;
+          },
+          null,
+          { timeout: 20000 },
+        );
+        const sample = () =>
+          p.evaluate(() => {
+            const layer = document.querySelector("#pdfPreserve");
+            const ctx = layer.getContext("2d");
+            const pick = (fx, fy) => {
+              const d = ctx.getImageData(
+                Math.round(layer.width * fx),
+                Math.round(layer.height * fy),
+                1,
+                1,
+              ).data;
+              return [d[0], d[1], d[2]];
+            };
+            // The photograph sits a third of the way down the page.
+            return { left: pick(0.25, 0.25), right: pick(0.75, 0.25) };
+          });
+        const first = await sample();
+        assert.ok(
+          first.left[0] > 150 && first.left[2] < 110,
+          `the photograph is ${first.left}`,
+        );
+        assert.ok(
+          first.right[2] > 150 && first.right[0] < 110,
+          `the photograph is ${first.right}`,
+        );
+        const turnTo = async (n) => {
+          await p.evaluate((n) => window.__flipvault.go(n), n);
+          await p.waitForFunction(
+            (n) =>
+              document.querySelector("#pageInput").value === String(n) &&
+              document.querySelector("#loading").hidden,
+            n,
+            { timeout: 20000 },
+          );
+          await p.waitForTimeout(500);
+        };
+        await turnTo(2);
+        const gone = await p.evaluate(() => {
+          const layer = document.querySelector("#pdfPreserve");
+          const canvas = document.querySelector("#pdfCanvas");
+          const ctx = canvas.getContext("2d");
+          // Where page one's photograph was, page two is only paper.
+          const d = ctx.getImageData(
+            Math.round(canvas.width * 0.25),
+            Math.round(canvas.height * 0.25),
+            1,
+            1,
+          ).data;
+          return {
+            hidden: layer.hidden,
+            width: layer.width,
+            height: layer.height,
+            paper: [d[0], d[1], d[2]],
+          };
+        });
+        assert.equal(
+          gone.hidden,
+          true,
+          "page one's pictures are still painted over page two",
+        );
+        assert.ok(
+          gone.width === 1 && gone.height === 1,
+          `the layer is still ${gone.width}×${gone.height}`,
+        );
+        const [pr, , pb] = gone.paper;
+        assert.ok(
+          !(pr > 130 && pb < 120) && !(pb > 130 && pr < 120),
+          `page one ghosted onto page two: ${gone.paper}`,
+        );
+        // A scanned textbook page is paper, not a picture: it stays dark.
+        await turnTo(3);
+        await p.waitForTimeout(1200);
+        assert.equal(
+          await p.evaluate(() => document.querySelector("#pdfPreserve").hidden),
+          true,
+          "a white textbook page was preserved as if it were a photograph",
+        );
+        // And the pictures come back when the page that owns them does.
+        await turnTo(1);
+        await p.waitForFunction(
+          () => document.querySelector("#pdfPreserve").hidden === false,
+          null,
+          { timeout: 20000 },
+        );
+        const back = await sample();
+        assert.ok(
+          back.left[0] > 150 && back.left[2] < 110,
+          `the photograph did not come back: ${back.left}`,
+        );
+      },
+    )
+  )
+    pass("turning the page takes the last page's pictures with it");
+
+  if (
+    await check(
+      "the fold in the air keeps the pictures when margins are not trimmed",
+      async () => {
+        const sheet = await p.evaluate(async () => {
+          const canvas = await window.__flipvault.composite(1, { curl: true });
+          if (!canvas) return null;
+          const ctx = canvas.getContext("2d");
+          const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+          let red = 0,
+            blue = 0,
+            count = 0;
+          for (let i = 0; i < data.length; i += 4 * 13) {
+            count += 1;
+            const r = data[i],
+              b = data[i + 2];
+            if (r > 150 && b < 110) red += 1;
+            if (b > 150 && r < 110) blue += 1;
+          }
+          return {
+            width: canvas.width,
+            height: canvas.height,
+            red: red / count,
+            blue: blue / count,
+          };
+        });
+        assert.ok(sheet, "the fold sheet could not be built");
+        // Trim margins are off, so the sheet is the whole page: 400 × 600.
+        assert.ok(
+          Math.abs(sheet.width / sheet.height - 400 / 600) < 0.02,
+          `the sheet is ${sheet.width}×${sheet.height}, not the whole page`,
+        );
+        assert.ok(
+          sheet.red > 0.004 && sheet.blue > 0.004,
+          `the folding sheet lost the photograph (red ${sheet.red}, blue ${sheet.blue})`,
+        );
+      },
+    )
+  )
+    pass("the fold in the air keeps the pictures when margins are not trimmed");
+
+  if (
+    await check("a new book starts from a blank stage", async () => {
+      // Start on the page that owns a picture, so there is something to leak.
+      await importBook("ghost.pdf", "application/pdf", ghost);
+      await darkTheme();
+      await p.waitForFunction(
+        () => {
+          const layer = document.querySelector("#pdfPreserve");
+          return layer && !layer.hidden && layer.width > 8;
+        },
+        null,
+        { timeout: 20000 },
+      );
+      await importBook("green.pdf", "application/pdf", green);
+      await darkTheme();
+      await p.waitForFunction(
+        () => {
+          const layer = document.querySelector("#pdfPreserve");
+          return layer && !layer.hidden && layer.width > 8;
+        },
+        null,
+        { timeout: 20000 },
+      );
+      const colours = await p.evaluate(() => {
+        const layer = document.querySelector("#pdfPreserve");
+        const ctx = layer.getContext("2d");
+        const data = ctx.getImageData(0, 0, layer.width, layer.height).data;
+        let red = 0,
+          blue = 0,
+          green = 0,
+          yellow = 0,
+          count = 0;
+        for (let i = 0; i < data.length; i += 4 * 11) {
+          count += 1;
+          const r = data[i],
+            g = data[i + 1],
+            b = data[i + 2];
+          if (r > 150 && b < 110 && g < 120) red += 1;
+          if (b > 150 && r < 110) blue += 1;
+          if (g > 150 && r < 120 && b < 120) green += 1;
+          if (r > 150 && g > 150 && b < 120) yellow += 1;
+        }
+        return {
+          red: red / count,
+          blue: blue / count,
+          green: green / count,
+          yellow: yellow / count,
+        };
+      });
+      assert.ok(
+        colours.green > 0.004 && colours.yellow > 0.004,
+        `the new book's photograph is missing: ${JSON.stringify(colours)}`,
+      );
+      assert.ok(
+        colours.red < 0.001 && colours.blue < 0.001,
+        `the last book's photograph is still on the stage: ${JSON.stringify(colours)}`,
+      );
+      // Leaving the reader empties the stage as well.
+      await p.evaluate(() => window.__flipvault.showHome());
+      await p.waitForFunction(
+        () => document.body.classList.contains("at-home"),
+        null,
+        {
+          timeout: 20000,
+        },
+      );
+      await p.waitForTimeout(600);
+      const home = await p.evaluate(() => ({
+        canvas: [
+          document.querySelector("#pdfCanvas").width,
+          document.querySelector("#pdfCanvas").height,
+        ],
+        preserve: [
+          document.querySelector("#pdfPreserve").width,
+          document.querySelector("#pdfPreserve").hidden,
+        ],
+        text: document.querySelector("#textLayer").childElementCount,
+        film: document.querySelector("#filmstrip").childElementCount,
+      }));
+      assert.deepEqual(home.canvas, [1, 1], "the page canvas was left painted");
+      assert.deepEqual(
+        home.preserve,
+        [1, true],
+        "the picture layer was left painted",
+      );
+      assert.equal(home.text, 0, "the text layer kept its spans");
+      assert.equal(home.film, 0, "the strip kept its buttons");
+    })
+  )
+    pass("a new book starts from a blank stage");
 
   if (
     await check("no uncaught browser errors in the new features", () => {
