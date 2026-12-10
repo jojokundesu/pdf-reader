@@ -36,6 +36,30 @@ Releases are published from the `main` branch. Each one is signed with a permane
 
 Older preview builds were signed with temporary debug keys. Android cannot update those in place: uninstall one of them once, install the release above, then restore your vault and re-import your PDFs. Do that only after exporting a backup. Details are in [docs/android-signing.md](docs/android-signing.md).
 
+## 1.9.2 · strip-and-picture release
+
+Themes and long books were the two places the reader still got in its own way. Both were fixed from
+the root, and the numbers below were measured in the browser at phone size.
+
+- **Greyscale artwork survives a theme.** A pencil drawing, a manga plate or a black-and-white
+  photograph has no colour at all, so the old rule dropped it and the dark filter turned it into a
+  photo-negative; a cover painted on white paper lost its colours for the opposite reason. Pictures are
+  judged by their ink now — a shaded drawing fills five or more luminance bands, a page of type fills
+  two — while flat diagrams, thin banners and margin graphics stay part of the page.
+- **A graphic lying over live text is not a picture.** Rectangles are checked against the document's own
+  text positions, so a margin block that happens to cover a paragraph no longer pastes a white box
+  across it and leaves the type unselectable underneath.
+- **The thumbnail strip is as long as the book.** A 1,000-page book is 50,994 px of strip with 160
+  thumbnails mounted around the page being read: a fling, a seek or a jump slides the window instead of
+  rebuilding the strip, and the strip moving never turns the reader's page.
+- **A vertical strip has its own controls.** A glass rail on the right edge appears on a double-tap —
+  page chip, find, paperclips, thumbnails, tools, exit focus, library — and fades five seconds later.
+  Arrow keys, the page chip and search hits scroll the strip instead of folding a sheet; press and hold
+  selects a word; pinch and Ctrl/⌘-wheel zoom the column and re-rasterise it.
+- **Long strips are windowed.** Above 300 pages the stack mounts 120 pages around the reader, keeps at
+  most five page rasters alive, and paints highlights into per-page layers rather than one canvas per
+  page.
+
 ## 1.8.3 · paper-physics release
 
 The page fold is the app's signature, and it was wrong in ways a phone shows
@@ -144,6 +168,11 @@ cd android && ./gradlew :app:assembleRelease
 ```
 
 The offline dictionary is generated at build time from the `wordnet` dev dependency into `public/dictionary/`, so it is never committed. `npm run dev` and `npm run build` run the generator automatically; run `npm run dictionary` by hand only after changing the generator. After `npm install` adds or updates a Capacitor plugin (for example `@capacitor/app`, which handles Android resume and "Open with" links), `npm run android:sync` must run before building the APK, otherwise the native project keeps the old plugin list.
+
+A full handover — every test and how to run it, the environment variables and ports, the architecture
+of `src/main.js`, the traps that have cost real time and the release steps — is in
+[docs/handover.md](docs/handover.md). Per-release verification, including the prompt audit and the
+measured numbers, is in `docs/verification-<version>.md`.
 
 The web build runs in any current browser and can be installed from the browser menu. The Android app packages the same reader, so no connection is needed for reading. Automated tests cover page-turn gestures, text selection and highlighting, search-hit alignment, dictionary lookup, the library and resume flows, backup and restore, offline reload, PDF export and a synthetic 1,000-page import. Android release builds are compiled in CI, and the signing certificate is checked before anything is published.
 

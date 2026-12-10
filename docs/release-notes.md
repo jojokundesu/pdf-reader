@@ -2,7 +2,50 @@
 
 A private, offline reading room for Android and the browser. PDF pages retain their source rendering; supported ebooks, text and comic archives are converted locally into page-based reading copies.
 
-> **1.9.1 is the build to install.** It is signed with the same key as every FlipVault Pro release, so it updates in place and keeps your library. The optional **FlipVault Preview** APK is a separate install with its own library and cannot update FlipVault Pro.
+> **1.9.2 is the build to install.** It is signed with the same key as every FlipVault Pro release, so it updates in place and keeps your library. The optional **FlipVault Preview** APK is a separate install with its own library and cannot update FlipVault Pro.
+
+## What is new in 1.9.2 — the strip and the picture release
+
+Everything here was reproduced against the shipped 1.9.1 build before it was changed, and every number
+below was measured in the browser at phone size.
+
+- **Pictures on a themed page are judged by their ink, not by their colour.** A pencil drawing, a manga
+  plate, a black-and-white photograph and a charcoal sketch have no colour in them at all, so 1.9.1
+  dropped them and the dark theme's filter turned them into photo-negatives. A cover painted on white
+  paper was dropped for the opposite reason — too much white — and lost its colours. A rectangle is now
+  kept when it is _illustrated_: a shaded drawing fills five or more luminance bands, a page of type
+  fills two. Flat single-tint diagrams, thin banners of rasterised type and margin graphics stop being
+  pasted back over the page, and a drawing the converter cut into strips is merged back into one picture.
+- **A picture that lies over live text is not a picture.** Two thirds of a scanned page can be a
+  margin graphic whose box happens to cover a paragraph; keeping it pasted a white block across the
+  text and left the type unselectable under it. Rectangles are now measured against the document's own
+  text positions, and anything with more than a line of selectable text inside it stays themed.
+- **The preserve pass is done once, not once per turn.** Rectangles and their classification are
+  memoised per page and per raster size, the text behind the text test is read once per page, every
+  worker read is bounded, and a paint that finishes after its page has gone can no longer land on it.
+- **The thumbnail strip is as long as the book.** 1.9.1 mounted a window of 160 thumbnails and then let
+  the strip be only that wide, so dragging past it hit a wall and a 1,000-page book could not be
+  reached from the strip at all. The track now spans every page with a spacer at each end: a
+  1,000-page book is 50,994 px of strip, 160 buttons are mounted around the page you are reading, and
+  a fling, a seek or a jump moves the window instead of rebuilding the strip — with the reader's page
+  never changing because the strip moved. While fixing this, a real bug surfaced: any rebuild inside
+  the selection path clamped the strip's scroll position back to zero, which is why the strip used to
+  snap to page 1 after a jump.
+- **A vertical strip gets its own controls.** In a webtoon the top bar used to lie across the pages.
+  Now a glass rail on the right edge appears on a double-tap — page chip, find, paperclips, thumbnails,
+  tools, exit focus, library — fades five seconds after your last touch, and never zooms or turns the
+  page by accident. It is thumb-sized (52 px wide, 40 px buttons), it is reachable one-handed, and the
+  thumbnails drawer slides the strip aside instead of covering it.
+- **Long strip books are windowed, and the strip remembers what it may keep.** Above 300 pages the
+  stack mounts 120 pages around the reader and moves the window as they scroll; highlights are painted
+  into per-page layers instead of one canvas per page, preserved pictures are only kept when the theme
+  actually needs them, and anything further than two pages away gives its raster back. Five page
+  rasters are alive at any moment, however long the book.
+- **A strip now behaves like a page.** Arrow keys, the page chip and a search hit scroll the strip
+  instead of folding a sheet; a double-tap opens the rail rather than zooming; press and hold a word
+  selects it and the same highlight/copy/meaning bar appears; saved highlights can be tapped to open
+  their sheet; pinch and Ctrl/⌘-wheel zoom the column between 1× and 3× and re-rasterise at the new
+  width instead of upscaling a blurry copy.
 
 ## What is new in 1.9.1 — the steady-stage release
 

@@ -190,6 +190,155 @@ async function greenBook() {
   return Buffer.from(await doc.save());
 }
 
+/** A PNG from a per-pixel painter: [r, g, b] for every pixel. */
+function paintPng(width, height, paint) {
+  const raw = Buffer.alloc((width * 3 + 1) * height);
+  for (let y = 0; y < height; y += 1) {
+    const row = y * (width * 3 + 1);
+    raw[row] = 0;
+    for (let x = 0; x < width; x += 1) {
+      const i = row + 1 + x * 3;
+      const [r, g, b] = paint(x, y);
+      raw[i] = Math.max(0, Math.min(255, Math.round(r)));
+      raw[i + 1] = Math.max(0, Math.min(255, Math.round(g)));
+      raw[i + 2] = Math.max(0, Math.min(255, Math.round(b)));
+    }
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", deflateSync(raw)),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+/** Stippled, smoothly shaded pen-and-ink drawing: no colour anywhere. */
+function shadedGrayscalePng(width = 320, height = 420) {
+  return paintPng(width, height, (x, y) => {
+    const u = x / width,
+      v = y / height;
+    const face = Math.hypot(u - 0.5, v - 0.45) < 0.3;
+    const hair = v < 0.3 && Math.abs(u - 0.5) < 0.34;
+    const shade = 40 + 170 * (0.25 + 0.6 * Math.abs(Math.sin(u * 9 + v * 6)));
+    if (hair) {
+      const dark = 30 + 40 * Math.abs(Math.sin(u * 60));
+      return [dark, dark, dark];
+    }
+    if (face) {
+      const tone = 90 + 120 * v + 30 * Math.sin(u * 26);
+      return [tone, tone, tone];
+    }
+    if (y > height * 0.8) {
+      const ground = 60 + 120 * Math.abs(Math.sin(u * 14));
+      return [ground, ground, ground];
+    }
+    return [shade, shade, shade];
+  });
+}
+
+/** A painted cover on white paper: rich shading, two thirds paper. */
+function whiteCoverPng(width = 300, height = 420) {
+  return paintPng(width, height, (x, y) => {
+    const u = x / width,
+      v = y / height;
+    const head = Math.hypot((u - 0.5) * 1.4, v - 0.22) < 0.16;
+    const body = Math.abs(u - 0.5 - (v - 0.55) * 0.18) < 0.24 && v > 0.34;
+    if (head) {
+      // A shaded face: every luminance from 60 to 205.
+      const light =
+        60 + 145 * Math.max(0, 1 - Math.hypot(u - 0.44, v - 0.18) * 5);
+      return [light, light * 0.62, light * 0.5];
+    }
+    if (body) {
+      // A painted coat, deep at the hem, bright at the shoulders.
+      const light = 40 + 175 * (1 - v) + 25 * Math.sin(u * 12);
+      return [light * 0.4, light * 0.55, 30 + light];
+    }
+    return [252, 251, 249];
+  });
+}
+
+/** A flat diagram: one pale tint on white, no shading at all. */
+function flatDiagramPng(width = 300, height = 200) {
+  return paintPng(width, height, (x, y) => {
+    const u = x / width,
+      v = y / height;
+    const bubble = Math.hypot(u - 0.5, v - 0.5) < 0.28;
+    return bubble ? [198, 224, 244] : [253, 253, 252];
+  });
+}
+
+// Six pages, six answers for the preserve layer: pen-and-ink art, a cover on
+// white paper, a flat word web, a thin banner, a margin graphic lying over body
+// text, and one illustration sliced into strips by the converter.
+async function preserveBook() {
+  const doc = await PDFDocument.create();
+  const art = await doc.embedPng(shadedGrayscalePng());
+  const cover = await doc.embedPng(whiteCoverPng());
+  const diagram = await doc.embedPng(flatDiagramPng());
+  const banner = await doc.embedPng(
+    paintPng(300, 40, (x, y) =>
+      y > 12 && y < 26 ? [40, 40, 40] : [253, 253, 251],
+    ),
+  );
+  const margin = await doc.embedPng(
+    paintPng(40, 200, (x) => (x < 14 ? [120, 60, 40] : [251, 251, 250])),
+  );
+  // A pencil drawing the converter cut into twelve bands: each band is its own
+  // image object, and every tone of the drawing lives in one of them.
+  const strips = [];
+  for (let i = 0; i < 12; i += 1) {
+    strips.push(
+      await doc.embedPng(
+        paintPng(240, 16, (x, y) => {
+          const tone = Math.round(30 + i * 13 + (x / 240) * 18 + (y % 3));
+          return [tone, tone, tone];
+        }),
+      ),
+    );
+  }
+
+  // 1. a full-page pen-and-ink illustration
+  const one = doc.addPage([400, 600]);
+  one.drawImage(art, { x: 8, y: 8, width: 384, height: 584 });
+
+  // 2. a character cover on white paper
+  const two = doc.addPage([400, 600]);
+  two.drawImage(cover, { x: 50, y: 80, width: 300, height: 420 });
+
+  // 3. a flat word web on white
+  const three = doc.addPage([400, 600]);
+  three.drawImage(diagram, { x: 50, y: 200, width: 300, height: 200 });
+
+  // 4. a thin banner of rasterised type
+  const four = doc.addPage([400, 600]);
+  four.drawText("body text above the banner", { x: 40, y: 540, size: 18 });
+  four.drawImage(banner, { x: 20, y: 480, width: 360, height: 48 });
+  four.drawText("body text below the banner", { x: 40, y: 440, size: 18 });
+
+  // 5. a margin graphic whose box lies over sixteen lines of live text
+  const five = doc.addPage([400, 600]);
+  five.drawImage(margin, { x: 6, y: 120, width: 46, height: 230 });
+  for (let i = 0; i < 16; i += 1)
+    five.drawText(
+      `A line of the reader's own text, set in the file, on line ${i + 1}.`,
+      { x: 24, y: 330 - i * 18, size: 11 },
+    );
+
+  // 6. one drawing sliced into twelve touching strips by the converter
+  const six = doc.addPage([400, 600]);
+  strips.forEach((image, i) => {
+    six.drawImage(image, { x: 80, y: 120 + i * 16, width: 240, height: 16 });
+  });
+
+  return Buffer.from(await doc.save());
+}
+
 const JSZip = (await import("jszip")).default;
 function epubWithHeadings() {
   const epub = new JSZip();
@@ -331,6 +480,7 @@ const mixed = await mixedBook();
 const photo = (await photoBook()).bytes;
 const ghost = await ghostBook();
 const green = await greenBook();
+const preservePages = await preserveBook();
 const epub = await epubWithHeadings();
 
 try {
@@ -1532,6 +1682,393 @@ try {
     })
   )
     pass("a new book starts from a blank stage");
+
+  /* ── 1.1 what is a picture and what is paper ─────────────────────────── */
+  if (
+    await check(
+      "greyscale art, white-paper covers and sliced drawings keep their ink",
+      async () => {
+        await importBook("preserve.pdf", "application/pdf", preservePages);
+        await darkTheme();
+        const turnTo = async (n) => {
+          await p.evaluate((n) => window.__flipvault.go(n), n);
+          await p.waitForFunction(
+            (n) =>
+              document.querySelector("#pageInput").value === String(n) &&
+              document.querySelector("#loading").hidden,
+            n,
+            { timeout: 25000 },
+          );
+          await p.waitForTimeout(1600);
+        };
+        const layer = () =>
+          p.evaluate(() => {
+            const c = document.querySelector("#pdfPreserve");
+            if (!c || c.hidden || c.width < 8) return { visible: false };
+            const ctx = c.getContext("2d");
+            const at = (fx, fy) => {
+              const d = ctx.getImageData(
+                Math.round(c.width * fx),
+                Math.round(c.height * fy),
+                1,
+                1,
+              ).data;
+              return [d[0], d[1], d[2]];
+            };
+            let grey = 0,
+              colour = 0,
+              white = 0,
+              count = 0;
+            const data = ctx.getImageData(0, 0, c.width, c.height).data;
+            for (let i = 0; i < data.length; i += 4 * 29) {
+              // The layer is transparent except where a picture was kept.
+              if (data[i + 3] < 10) continue;
+              count += 1;
+              const r = data[i],
+                g = data[i + 1],
+                b = data[i + 2];
+              const spread = Math.max(r, g, b) - Math.min(r, g, b);
+              const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+              if (spread <= 24 && lum > 35 && lum < 225) grey += 1;
+              if (spread > 30) colour += 1;
+              if (lum > 235) white += 1;
+            }
+            return {
+              visible: true,
+              grey: grey / count,
+              colour: colour / count,
+              white: white / count,
+              centre: at(0.5, 0.5),
+            };
+          });
+        // 1. a full-page pen-and-ink illustration: no colour in it at all, and
+        //    it used to be inverted into a photo-negative.
+        await turnTo(1);
+        const art = await layer();
+        assert.equal(art.visible, true, "the grayscale illustration is themed");
+        assert.ok(
+          art.grey > 0.5,
+          `the illustration's midtones are missing: ${JSON.stringify(art)}`,
+        );
+        assert.ok(
+          art.white < 0.2,
+          `the illustration was pasted back as paper: ${JSON.stringify(art)}`,
+        );
+        // 2. a character cover on white paper.
+        await turnTo(2);
+        const cover = await layer();
+        assert.equal(cover.visible, true, "the cover on white paper is themed");
+        assert.ok(
+          cover.colour > 0.02,
+          `the cover lost its colours: ${JSON.stringify(cover)}`,
+        );
+        // 3. a flat word web: paper with one pale tint.
+        await turnTo(3);
+        const diagram = await layer();
+        assert.equal(
+          diagram.visible,
+          false,
+          `a flat diagram was preserved: ${JSON.stringify(diagram)}`,
+        );
+        // 4. a rasterised heading in a thin banner.
+        await turnTo(4);
+        assert.equal(
+          (await layer()).visible,
+          false,
+          "a thin banner of type was preserved",
+        );
+        // 5. a margin graphic whose box lies over live body text.
+        await turnTo(5);
+        assert.equal(
+          (await layer()).visible,
+          false,
+          "a margin block lying over body text was preserved",
+        );
+        // 6. one drawing sliced into twelve touching strips.
+        await turnTo(6);
+        const sliced = await layer();
+        assert.equal(
+          sliced.visible,
+          true,
+          "a sliced illustration was dropped strip by strip",
+        );
+        assert.ok(
+          sliced.grey > 0.3,
+          `the sliced illustration has no tones: ${JSON.stringify(sliced)}`,
+        );
+      },
+    )
+  )
+    pass(
+      "greyscale art, white-paper covers and sliced drawings keep their ink",
+    );
+
+  /* ── 3.1 the strip's rail ────────────────────────────────────────────── */
+  if (
+    await check("the strip's controls hide until a double-tap", async () => {
+      await importBook("webtoon.pdf", "application/pdf", webtoon);
+      await p.waitForFunction(
+        () => document.querySelector("#scrollStack").hidden === false,
+        null,
+        { timeout: 25000 },
+      );
+      await p.waitForTimeout(800);
+      const initial = await p.evaluate(() => ({
+        layout: document.body.classList.contains("scroll-layout"),
+        open: document.body.classList.contains("scroll-hud-open"),
+        opacity: getComputedStyle(document.querySelector(".topbar")).opacity,
+        thumbs: document.body.classList.contains("scroll-thumbs-open"),
+        zoom: getComputedStyle(document.querySelector("#bookViewport"))
+          .getPropertyValue("--scroll-zoom")
+          .trim(),
+      }));
+      assert.equal(initial.layout, true, "the strip does not own the chrome");
+      assert.equal(initial.open, false);
+      assert.equal(initial.opacity, "0", "the rail is on screen by default");
+      assert.equal(initial.thumbs, false);
+      assert.equal(initial.zoom, "1");
+      // A single tap is a tap on a page, not a request for controls.
+      await p.mouse.click(200, 420);
+      await p.waitForTimeout(400);
+      assert.equal(
+        await p.evaluate(() =>
+          document.body.classList.contains("scroll-hud-open"),
+        ),
+        false,
+        "one tap opened the rail",
+      );
+      // A double-tap is.
+      await p.mouse.click(200, 420);
+      await p.waitForTimeout(80);
+      await p.mouse.click(200, 420);
+      await p.waitForTimeout(500);
+      const rail = await p.evaluate(() => {
+        const bar = document.querySelector(".topbar");
+        const box = bar.getBoundingClientRect();
+        const buttons = [...bar.querySelectorAll("button")].filter(
+          (el) => el.getBoundingClientRect().width > 0,
+        );
+        const boxes = buttons.map((el) => ({
+          id: el.id,
+          box: el.getBoundingClientRect(),
+        }));
+        let overlap = 0;
+        for (let i = 0; i < boxes.length; i += 1)
+          for (let j = i + 1; j < boxes.length; j += 1) {
+            const a = boxes[i].box,
+              b = boxes[j].box;
+            if (
+              a.left < b.right &&
+              b.left < a.right &&
+              a.top < b.bottom &&
+              b.top < a.bottom
+            )
+              overlap += 1;
+          }
+        return {
+          open: document.body.classList.contains("scroll-hud-open"),
+          opacity: getComputedStyle(bar).opacity,
+          right: box.right,
+          width: box.width,
+          height: box.height,
+          viewport: innerWidth,
+          ids: boxes.map((b) => b.id),
+          overlap,
+          zoom: getComputedStyle(document.querySelector("#bookViewport"))
+            .getPropertyValue("--scroll-zoom")
+            .trim(),
+          inside: boxes.every(
+            (b) => b.box.left >= box.left - 1 && b.box.right <= box.right + 1,
+          ),
+        };
+      });
+      assert.equal(rail.open, true, "a double-tap did not open the rail");
+      assert.equal(rail.opacity, "1");
+      assert.ok(
+        rail.right >= rail.viewport - 24 && rail.width <= 72,
+        `the rail is at ${rail.right} of ${rail.viewport}, ${rail.width} px wide`,
+      );
+      assert.ok(
+        rail.height > rail.width,
+        `the rail is a column, not a bar (${rail.width}×${rail.height})`,
+      );
+      assert.equal(rail.inside, true, "a rail button escaped the rail");
+      assert.equal(rail.overlap, 0, "two rail buttons overlap");
+      assert.ok(rail.ids.includes("scrollPageChip"));
+      assert.ok(rail.ids.includes("focusTools"));
+      assert.ok(rail.ids.includes("scrollThumbsBtn"));
+      assert.equal(rail.zoom, "1", "the double-tap zoomed the strip");
+      // Five seconds of not touching it and it is gone again.
+      await p.waitForTimeout(5400);
+      assert.equal(
+        await p.evaluate(() =>
+          document.body.classList.contains("scroll-hud-open"),
+        ),
+        false,
+        "the rail never faded",
+      );
+    })
+  )
+    pass(
+      "the strip's controls hide until a double-tap and fade after five seconds",
+    );
+
+  /* ── 3.3 navigation, seams and the strip's own layers ────────────────── */
+  if (
+    await check(
+      "a key press in a strip scrolls it, it does not fold a page",
+      async () => {
+        await p.evaluate(() => window.__flipvault.go(1));
+        await p.waitForTimeout(700);
+        await p.keyboard.press("ArrowRight");
+        await p.waitForFunction(
+          () => document.querySelector("#pageInput").value === "2",
+          null,
+          { timeout: 15000 },
+        );
+        await p.waitForTimeout(700);
+        const moved = await p.evaluate(() => ({
+          top: document.querySelector("#scrollStack").scrollTop,
+          page: window.__flipvault.page,
+          curl: getComputedStyle(document.querySelector("#curlCanvas")).display,
+          strip: document.body.dataset.strip,
+          margin: getComputedStyle(
+            document.querySelectorAll("#scrollStack .scroll-page")[1] ||
+              document.body,
+          ).marginTop,
+          canvases: document.querySelectorAll(
+            "#scrollStack canvas.scroll-highlights",
+          ).length,
+          overlays: document.querySelectorAll(
+            '#scrollStack .scroll-page[data-page="1"] .text-layer',
+          ).length,
+        }));
+        assert.ok(moved.top > 100, `the strip did not scroll (${moved.top})`);
+        assert.equal(moved.page, 2);
+        assert.equal(moved.curl, "none", "a fold was started in a strip");
+        assert.equal(
+          moved.strip,
+          "on",
+          "a strip kept a seam between its pages",
+        );
+        assert.equal(moved.margin, "0px", `the seam is ${moved.margin}`);
+        assert.equal(
+          moved.canvases,
+          0,
+          "the strip still allocates a highlight canvas per page",
+        );
+        assert.equal(moved.overlays, 1, "the slot has no text layer to select");
+      },
+    )
+  )
+    pass("a key press in a strip scrolls it, it does not fold a page");
+
+  if (
+    await check("a strip can search and highlight like a page", async () => {
+      // Search first: the strip's own search layer has to receive the marks.
+      await p.evaluate(() => document.querySelector("#focusSearch").click());
+      await p.waitForFunction(
+        () => !document.querySelector("#readerSearch").hidden,
+        null,
+        { timeout: 10000 },
+      );
+      await p.locator("#searchInput").fill("panel 3");
+      await p.waitForTimeout(1200);
+      const marked = await p.evaluate(() => ({
+        hits: document.querySelectorAll(
+          "#scrollStack .search-layer .search-rect",
+        ).length,
+        layers: document.querySelectorAll("#scrollStack .search-layer").length,
+      }));
+      assert.ok(marked.layers > 0, "no search layer was mounted");
+      assert.ok(marked.hits > 0, "the search hit was not painted in the strip");
+      await p.evaluate(() => document.querySelector("#closeSearch").click());
+      // And a press-and-hold selects a word and saves a highlight.
+      // A word has to be somewhere the dock and the page edge are not, so each
+      // candidate is scrolled to the middle of the screen before it is used.
+      const word = await p.evaluate(async () => {
+        const slot = document.querySelector(
+          '#scrollStack .scroll-page[data-page="2"]',
+        );
+        if (!slot) return null;
+        const spans = [...slot.querySelectorAll(".text-layer span")];
+        for (const span of spans) {
+          if (!span.textContent.trim()) continue;
+          span.scrollIntoView({ block: "center", behavior: "instant" });
+          await new Promise((r) => setTimeout(r, 350));
+          const box = span.getBoundingClientRect();
+          const cy = box.top + box.height / 2;
+          if (cy < 160 || cy > innerHeight - 180 || box.width < 6) continue;
+          return {
+            x: box.left + Math.min(10, Math.max(2, box.width / 2)),
+            y: cy,
+            text: span.textContent,
+          };
+        }
+        return null;
+      });
+      if (!word) throw new Error("page 2 of the strip has no selectable text");
+      await p.mouse.move(word.x, word.y);
+      await p.mouse.down();
+      await p.waitForTimeout(700);
+      await p.mouse.up();
+      await p.waitForFunction(
+        () => document.querySelector("#selectionActions").hidden === false,
+        null,
+        { timeout: 8000 },
+      );
+      const selected = await p.evaluate(() => ({
+        text: document.querySelector("#selectionCount").textContent,
+        title: document.querySelector("#selectionCount").title,
+      }));
+      assert.match(
+        selected.text,
+        /^\d+w · \d+c$/,
+        `the selection bar says ${JSON.stringify(selected)}`,
+      );
+      assert.ok(
+        selected.title.trim().length > 0 &&
+          word.text.includes(selected.title.trim()),
+        `the selection picked “${selected.title}”, which is not in “${word.text}”`,
+      );
+      await p.evaluate(() =>
+        document.querySelector("#highlightSelection").click(),
+      );
+      await p.waitForTimeout(900);
+      const painted = await p.evaluate(
+        () =>
+          document.querySelectorAll(
+            '#scrollStack .scroll-page[data-page="2"] .text-highlight[data-highlight]',
+          ).length,
+      );
+      assert.ok(painted > 0, "the highlight was saved but not painted");
+    })
+  )
+    pass("a strip can search and highlight like a page");
+
+  if (
+    await check(
+      "the strip keeps five rasters and evicts the rest",
+      async () => {
+        await p.evaluate(() => window.__flipvault.go(5));
+        await p.waitForTimeout(1200);
+        await p.evaluate(() => window.__flipvault.go(1));
+        await p.waitForTimeout(1200);
+        const live = await p.evaluate(() => ({
+          canvases: document.querySelectorAll(
+            "#scrollStack canvas.scroll-canvas",
+          ).length,
+          page: window.__flipvault.page,
+        }));
+        assert.equal(live.page, 1);
+        assert.ok(
+          live.canvases <= 5,
+          `${live.canvases} page rasters are alive at once`,
+        );
+      },
+    )
+  )
+    pass("the strip keeps five rasters and evicts the rest");
 
   if (
     await check("no uncaught browser errors in the new features", () => {

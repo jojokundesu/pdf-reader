@@ -345,7 +345,7 @@ let clipColor = "#b9c6ce",
 const app = $("#app");
 app.innerHTML = `
 <aside class="rail"><a class="brand" href="#" aria-label="FlipVault home">${icon("book-open")}</a><div class="rail-group">${btn("library", "library-big", "Your library")}${btn("reader", "book-open-text", "Reading room", "active")}${btn("clips", "paperclip", "Paperclips, notes & highlights")}${btn("search", "search", "Search this book")}</div><div class="rail-bottom">${btn("help", "circle-help", "Help & getting started")}<span class="avatar">Y</span></div></aside>
-<div class="shell"><header class="topbar hud"><button id="homeBrand" class="wordmark" aria-label="Go to my library">FlipVault <span>PRO</span></button>${btn("tocBtn", "list", "Table of contents", "icon-btn top-icon toc-btn")}<div class="breadcrumb"><button id="crumbHome" class="crumb-home">My library</button>${icon("chevron-right")}<strong id="bookTitle">Welcome</strong></div><div class="top-actions">${btn("focusSearch", "search", "Find in this book", "icon-btn top-icon")}${btn("clipsTop", "paperclip", "Paperclips, notes & highlights", "icon-btn top-icon")}${btn("focusTools", "sliders-horizontal", "Reader tools", "icon-btn top-icon")}${btn("exitFocus", "minimize", "Exit focus mode", "icon-btn top-icon")}<button id="vault" class="vault-pill">${icon("shield-check")}<span>Saved on device</span><b></b></button>${btn("import", "plus", "Import a book", "import-btn")}</div></header>
+<div class="shell"><header class="topbar hud"><button id="scrollPageChip" class="scroll-page-chip" aria-label="Go to page" hidden><strong>1</strong><span>/12</span></button><div id="scrollRailRule" class="scroll-rail-rule" hidden></div><button id="homeBrand" class="wordmark" aria-label="Go to my library">FlipVault <span>PRO</span></button>${btn("tocBtn", "list", "Table of contents", "icon-btn top-icon toc-btn")}<div class="breadcrumb"><button id="crumbHome" class="crumb-home">My library</button>${icon("chevron-right")}<strong id="bookTitle">Welcome</strong></div><div class="top-actions">${btn("focusSearch", "search", "Find in this book", "icon-btn top-icon")}${btn("clipsTop", "paperclip", "Paperclips, notes & highlights", "icon-btn top-icon")}${btn("scrollThumbsBtn", "gallery-horizontal-end", "Page thumbnails", "icon-btn top-icon scroll-only-btn")}${btn("focusTools", "sliders-horizontal", "Reader tools", "icon-btn top-icon")}${btn("scrollZoomReset", "scan", "Zoom out to fit width", "icon-btn top-icon scroll-only-btn")}${btn("exitFocus", "minimize", "Exit focus mode", "icon-btn top-icon")}${btn("scrollHomeBtn", "library-big", "My library", "icon-btn top-icon scroll-only-btn")}<button id="vault" class="vault-pill">${icon("shield-check")}<span>Saved on device</span><b></b></button>${btn("import", "plus", "Import a book", "import-btn")}</div></header>
 <main><section id="home" class="home" aria-label="Your library"><div class="home-hero"><div><div class="eyebrow">YOUR READING ROOM</div><h1>A little less noise. A little more book.</h1><p class="home-sub">Everything you read and mark stays on this device.</p></div><div class="home-hero-actions"><button id="homeImport" class="primary home-import">${icon("plus")}<span>Add a book</span></button><button id="homeBackup" class="secondary home-backup">${icon("shield-check")}<span>Back up reading data</span></button></div></div><div id="homeContinue" class="home-continue" hidden></div><div class="home-head-row"><h2 class="home-title">Your books</h2><span id="homeCount" class="home-count"></span></div><div id="homeGrid" class="home-grid"></div></section>
 <div class="workspace-header hud"><div><div class="eyebrow">YOUR READING ROOM</div><h1>A little less noise. A little more book.</h1></div><button id="focus" class="subtle">${icon("maximize")}<span>Focus mode</span></button></div>
 <div class="reader-toolbar hud"><div class="toolbar-group"><button id="layout" class="text-btn">${icon("panels-top-left")}<span>Auto spread</span>${icon("chevron-down")}</button><span class="divider"></span><button id="theme" class="text-btn">${icon("sun")}<span>Original paper</span>${icon("chevron-down")}</button></div><div class="toolbar-group"><span class="tool-label">TOOLS</span>${btn("addClip", "paperclip", "Attach a paperclip")}</div></div>
@@ -943,6 +943,21 @@ function resetReaderRuntime() {
   tocLoading += 1;
   updateTocButton();
   destroyScrollStack();
+  // The strip's rail, its open sheets and its seam class belong to the book
+  // that is being closed.
+  clearTimeout(scrollHudTimer);
+  scrollHudTimer = 0;
+  scrollTapLast = null;
+  scrollPinch = null;
+  scrollPointers.clear();
+  document.body.classList.remove(
+    "scroll-layout",
+    "scroll-hud-open",
+    "scroll-thumbs-open",
+  );
+  delete document.body.dataset.strip;
+  $("#bookViewport").style.setProperty("--scroll-zoom", "1");
+  $("#bookViewport").classList.remove("strip-zoomed");
   clearStageSurfaces();
 }
 
@@ -1784,8 +1799,19 @@ function prefetchNeighbours() {
     const order = [page + 1, page - 1];
     const step = () => {
       if (pdf !== doc) return;
-      // A turn, an active raster or a text extraction all outrank prefetching.
-      if (turning || pageRenders.size || textJobs) return setTimeout(step, 120);
+      // A turn, an active raster, a text extraction — and above all the
+      // preservation pass for the page the reader is *looking at* — all outrank
+      // prefetching. On a 90 MB linked PDF the operator list for the next page
+      // queued in front of the current page's, so the page on screen stayed
+      // inverted while the worker read a page nobody had asked for yet.
+      if (
+        turning ||
+        pageRenders.size ||
+        textJobs ||
+        preserveQueue.size ||
+        preserveRunning
+      )
+        return setTimeout(step, 120);
       const n = order.shift();
       if (n === undefined) return;
       if (n < 1 || n > doc.numPages) return step();
@@ -1798,11 +1824,27 @@ function prefetchNeighbours() {
         );
     };
     step();
-  }, 180);
+  }, 350);
 }
 const activeTextLayers = new WeakMap();
 
 function visibleLayers() {
+  // A strip has one set of layers per mounted page; the same highlight, search
+  // and selection passes then work there without a second implementation.
+  if (isScrollMode()) {
+    const pairs = [];
+    for (const [n, slot] of scrollSlots) {
+      if (!slot.text) continue;
+      pairs.push({
+        page: n,
+        text: slot.text,
+        search: slot.search,
+        selection: slot.selection,
+        highlights: slot.hl,
+      });
+    }
+    return pairs;
+  }
   const pairs = [
     {
       page: Number($("#rightPage").dataset.page) || page,
@@ -1824,7 +1866,7 @@ function visibleLayers() {
 }
 
 function pageElement(layer) {
-  return layer?.closest(".page") || null;
+  return layer?.closest(".page, .scroll-page") || null;
 }
 
 function projectRects(overlay, rects, className, dataset) {
@@ -2010,7 +2052,10 @@ function wordRangeAtPoint(x, y) {
     const near = nearbyTextRange(layer, x, y);
     if (near) return near;
   }
-  for (const layer of [$("#rightPage"), $("#leftPage")]) {
+  const scope = isScrollMode()
+    ? [...document.querySelectorAll("#scrollStack .scroll-page")]
+    : [$("#rightPage"), $("#leftPage")];
+  for (const layer of scope) {
     const textLayer = layer?.querySelector(".text-layer");
     if (!textLayer) continue;
     const box = textLayer.getBoundingClientRect();
@@ -2028,8 +2073,9 @@ function paintSelection() {
   const layer = selectionLayerFor(selectionRange);
   const pageEl = pageElement(layer);
   if (!pageEl) return;
-  const overlay =
-    layer.id === "leftTextLayer"
+  const overlay = pageEl.classList.contains("scroll-page")
+    ? pageEl.querySelector(".selection-layer")
+    : layer.id === "leftTextLayer"
       ? $("#leftSelectionLayer")
       : $("#selectionLayer");
   projectRects(
@@ -2643,6 +2689,7 @@ async function go(n, animate = false, playSound = true) {
   if (n === page) return;
   clearSelection();
   if (
+    !isScrollMode() &&
     animate &&
     Math.abs(n - page) === 1 &&
     zoom === 1 &&
@@ -2908,9 +2955,12 @@ async function pumpThumbnails() {
 let filmObserver;
 // The thumbnail strip follows the page you are on: whenever the page changes
 // the matching thumbnail is scrolled to the middle of the strip.
-function centerFilmOnPage(behavior = "auto") {
+function centerFilmOnPage(behavior = "auto", { force = false } = {}) {
   const strip = $("#filmstrip");
   if (!strip || strip.hidden) return;
+  // A reader dragging the strip is not asking to be pulled back to the page
+  // they are reading: only a page turn may re-centre it.
+  if (!force && Date.now() - filmScrolledAt < 1200) return;
   const thumb = strip.querySelector(".thumb.selected");
   if (!thumb) return;
   const target =
@@ -2955,7 +3005,15 @@ function setFilmstripCollapsed(collapsed, { persist = true } = {}) {
     store
       .put("settings", filmstripCollapsed, "filmstripCollapsed")
       .catch(() => {});
-  if (!filmstripCollapsed) centerFilmOnPage();
+  if (!filmstripCollapsed) {
+    // A hidden strip measures zero; opening it is the moment to learn the real
+    // pitch, put the spacers back and centre the page again.
+    requestAnimationFrame(() => {
+      measureFilmMetrics();
+      applyFilmSpacers();
+      centerFilmOnPage();
+    });
+  }
 }
 /**
  * Margins on or off. A scan's white border is not part of the book, and on a
@@ -3027,7 +3085,14 @@ function refitAfterShutter() {
  */
 const FILM_WINDOW = 160;
 const FILM_WINDOW_MAX_BOOK = 200;
+// How close the scrolled centre may come to the edge of the mounted window
+// before it is shifted. Coarse enough that a fling shifts a handful of times,
+// fine enough that a thumbnail is always mounted before it is needed.
+const FILM_EDGE = 35;
 let filmWindow = { start: 1, end: 0 };
+let filmMetrics = { width: 55, gap: 16, pitch: 71 };
+let filmScrolledAt = 0;
+let filmScrollFrame = 0;
 
 /** The pages the strip should hold, centred on `center`. */
 function filmRange(center = page) {
@@ -3038,8 +3103,63 @@ function filmRange(center = page) {
   const start = Math.max(1, Math.min(center - half, total - FILM_WINDOW + 1));
   return { start, end: Math.min(total, start + FILM_WINDOW - 1) };
 }
+/**
+ * The width of one button and the gap after it.
+ *
+ * Every page of the book sits at exactly `(k - 1) * pitch` on the strip's
+ * virtual track, so the two spacer elements can stand in for the pages that are
+ * not mounted and the scrollbar tells the truth about the whole book.
+ */
+function measureFilmMetrics(strip = $("#filmstrip")) {
+  if (!strip) return filmMetrics;
+  const thumb = strip.querySelector(".thumb");
+  const style = getComputedStyle(strip);
+  const gap = parseFloat(style.columnGap || style.gap || "16") || 0;
+  const width = thumb?.offsetWidth || 0;
+  if (width > 0) filmMetrics = { width, gap, pitch: width + gap };
+  // A hidden strip measures zero; a hidden strip still needs a pitch, so the
+  // last good one (or the CSS breakpoint's) is kept.
+  else if (!filmMetrics.pitch)
+    filmMetrics = { width: 55, gap: 16, pitch: 55 + 16 };
+  return filmMetrics;
+}
+function filmSpacers(strip) {
+  return {
+    left: strip.querySelector(".film-spacer-left"),
+    right: strip.querySelector(".film-spacer-right"),
+  };
+}
+/** Put the two spacers back to the widths that place page k at (k-1)·pitch. */
+function applyFilmSpacers(strip = $("#filmstrip")) {
+  if (!strip) return;
+  const total = pdf?.numPages || 0;
+  const { gap, pitch } = measureFilmMetrics(strip);
+  const { start, end } = filmWindow;
+  const { left, right } = filmSpacers(strip);
+  if (left) {
+    const span = start > 1 ? Math.max(0, (start - 1) * pitch - gap) : 0;
+    left.hidden = !(start > 1);
+    left.style.width = `${span}px`;
+  }
+  if (right) {
+    const span =
+      end > 0 && end < total ? Math.max(0, (total - end) * pitch - gap) : 0;
+    right.hidden = !(end > 0 && end < total);
+    right.style.width = `${span}px`;
+  }
+}
 function thumbMarkup(n) {
   return `<button class="thumb ${n === page ? "selected" : ""}" data-page="${n}" aria-label="Page ${n}"><div class="thumb-paper"><img alt="" loading="lazy"><span class="thumb-mark"></span></div><span class="thumb-number">${String(n).padStart(2, "0")}</span></button>`;
+}
+function thumbNode(n) {
+  const holder = document.createElement("div");
+  holder.innerHTML = thumbMarkup(n);
+  const el = holder.firstElementChild;
+  const url = thumbs.get(n);
+  const img = el.querySelector("img");
+  if (url && img) img.src = url;
+  filmObserver?.observe(el);
+  return el;
 }
 /** A thumbnail already in the cache goes straight back onto a rebuilt strip. */
 function restoreThumb(n) {
@@ -3048,59 +3168,194 @@ function restoreThumb(n) {
   const img = $(`#filmstrip .thumb[data-page="${n}"] img`);
   if (img) img.src = url;
 }
+function observeFilmThumbs(strip) {
+  if (!filmObserver)
+    filmObserver = new IntersectionObserver(
+      (entries) => {
+        for (const e of entries)
+          if (e.isIntersecting) {
+            queueThumbnail(+e.target.dataset.page);
+            filmObserver.unobserve(e.target);
+          }
+      },
+      { root: strip, rootMargin: "100px" },
+    );
+  for (const el of strip.querySelectorAll(".thumb")) {
+    filmObserver.observe(el);
+    restoreThumb(+el.dataset.page);
+  }
+}
 function buildFilm() {
   if (!pdf) return;
   // A shut shutter stays shut across books and restarts.
   setFilmstripCollapsed(filmstripCollapsed, { persist: false });
   filmObserver?.disconnect();
+  filmObserver = null;
   const { start, end } = filmRange(page);
   filmWindow = { start, end };
-  const html = [];
-  for (let n = start; n <= end; n += 1) html.push(thumbMarkup(n));
   const strip = $("#filmstrip");
+  const html = ['<div class="film-spacer film-spacer-left" hidden></div>'];
+  for (let n = start; n <= end; n += 1) html.push(thumbMarkup(n));
+  html.push('<div class="film-spacer film-spacer-right" hidden></div>');
   strip.innerHTML = html.join("");
-  filmObserver = new IntersectionObserver(
-    (entries) => {
-      for (const e of entries)
-        if (e.isIntersecting) {
-          queueThumbnail(+e.target.dataset.page);
-          filmObserver.unobserve(e.target);
-        }
-    },
-    { root: strip, rootMargin: "100px" },
-  );
-  for (const el of strip.querySelectorAll(".thumb")) {
-    filmObserver.observe(el);
-    restoreThumb(+el.dataset.page);
-  }
+  measureFilmMetrics(strip);
+  applyFilmSpacers(strip);
+  observeFilmThumbs(strip);
   updateFilmMarkers();
   centerFilmOnPage();
 }
 /**
- * Mark exactly the page being read, extending the window first if the reader
- * has left it.
+ * Shift the mounted window so `center` is inside it, without touching the
+ * scroll position.
+ *
+ * The old strip rebuilt itself around the current page and re-centred, so
+ * dragging it past the 80th mounted page hit a wall: there was nothing behind
+ * it and nothing ahead of it. The spacers keep the track's geometry true, and
+ * this only adds or removes the handful of buttons at the edges that changed —
+ * which is what lets a fling keep its momentum and its thumbnails.
+ */
+function updateFilmWindow(center, { force = false } = {}) {
+  const strip = $("#filmstrip");
+  if (!strip || !pdf) return false;
+  const total = pdf.numPages;
+  const next = filmRange(center);
+  if (!next.end) return false;
+  const { start, end } = filmWindow;
+  if (!force && next.start === start && next.end === end) return false;
+  measureFilmMetrics(strip);
+  const { left } = filmSpacers(strip);
+  const at = (n) => strip.querySelector(`.thumb[data-page="${n}"]`);
+  const overlaps =
+    next.start <= end && next.end >= start && end > 0 && start > 0;
+  if (!overlaps) {
+    // A jump from page 4 to page 900: one batch, then re-centre.
+    for (const el of strip.querySelectorAll(".thumb")) el.remove();
+    const frag = document.createDocumentFragment();
+    for (let n = next.start; n <= next.end; n += 1) frag.append(thumbNode(n));
+    if (left) left.after(frag);
+    else strip.append(frag);
+  } else {
+    // Trailing edge first, then the leading edge: the buttons that stay keep
+    // their identity, their image and their marks (and the fling keeps its
+    // momentum, because nothing under the finger was replaced).
+    for (let n = start; n < next.start; n += 1) at(n)?.remove();
+    for (let n = next.end + 1; n <= end; n += 1) at(n)?.remove();
+    if (next.start < start) {
+      const frag = document.createDocumentFragment();
+      for (let n = next.start; n < start; n += 1) frag.append(thumbNode(n));
+      const first = strip.querySelector(".thumb");
+      if (first) first.before(frag);
+      else if (left) left.after(frag);
+      else strip.append(frag);
+    }
+    if (next.end > end) {
+      const frag = document.createDocumentFragment();
+      for (let n = end + 1; n <= next.end; n += 1) frag.append(thumbNode(n));
+      const { right } = filmSpacers(strip);
+      if (right) right.before(frag);
+      else strip.append(frag);
+    }
+  }
+  filmWindow = { start: next.start, end: next.end };
+  applyFilmSpacers(strip);
+  if (!overlaps) {
+    observeFilmThumbs(strip);
+    updateFilmMarkers();
+    markFilmSelected();
+  }
+  return true;
+}
+/** The page under the middle of the strip, from its own scroll offset. */
+function filmCentrePage(strip = $("#filmstrip")) {
+  const total = pdf?.numPages || 0;
+  if (!strip || !total) return page;
+  const { pitch } = measureFilmMetrics(strip);
+  const raw =
+    (strip.scrollLeft + strip.clientWidth / 2) / Math.max(1, pitch) + 1;
+  return Math.max(1, Math.min(total, Math.round(raw)));
+}
+/**
+ * Follow a scroll of the strip itself: move the mounted window when the reader
+ * nears one of its edges, and never re-centre under their finger.
+ */
+function onFilmScroll() {
+  filmScrolledAt = Date.now();
+  if (filmScrollFrame) return;
+  filmScrollFrame = requestAnimationFrame(() => {
+    filmScrollFrame = 0;
+    const strip = $("#filmstrip");
+    if (!strip || !pdf) return;
+    filmScrolledAt = Date.now();
+    const total = pdf.numPages;
+    if (total <= FILM_WINDOW_MAX_BOOK) return;
+    const centre = filmCentrePage(strip);
+    const { start, end } = filmWindow;
+    const nearStart = start > 1 && centre - start <= FILM_EDGE;
+    const nearEnd = end < total && end - centre <= FILM_EDGE;
+    if (nearStart || nearEnd || centre < start || centre > end) {
+      // Every page keeps its own offset on the track, so restoring the numeric
+      // scroll position after the window moves is exact — and it is what stops
+      // a long jump (a batch replacement) from throwing the reader back to the
+      // start of the strip.
+      const anchor = strip.scrollLeft;
+      updateFilmWindow(centre);
+      if (Math.abs(strip.scrollLeft - anchor) > 2) strip.scrollLeft = anchor;
+      queueThumbnail(filmCentrePage(strip));
+    }
+  });
+}
+$("#filmstrip").addEventListener("scroll", onFilmScroll, { passive: true });
+/**
+ * Mark exactly the page being read, keeping it inside the mounted window.
  *
  * Doing this with `$$(".thumb").forEach` on every turn is what made an
  * 8,000-page book stutter: the strip holds at most FILM_WINDOW buttons now, and
  * only the previous and the current one are touched.
  */
+let filmSyncedPage = 0;
 function syncFilmSelection() {
   if (!pdf) return;
   const strip = $("#filmstrip");
   if (!strip) return;
+  // Nothing about the selection changed, and the reader is moving the strip:
+  // rebuilding it here would clamp the scroll position back to the top.
+  if (page === filmSyncedPage && Date.now() - filmScrolledAt < 1200) {
+    // The strip moved under the reader; the page did not. Only the mark has to
+    // be right, and rebuilding the window here would clamp the scroll back.
+    markFilmSelected();
+    return;
+  }
+  const pageChanged = page !== filmSyncedPage;
+  filmSyncedPage = page;
+  const total = pdf.numPages;
   if (page < filmWindow.start || page > filmWindow.end) {
+    if (total > FILM_WINDOW_MAX_BOOK && filmWindow.end > 0) {
+      updateFilmWindow(page, { force: true });
+      if (page < filmWindow.start || page > filmWindow.end) {
+        buildFilm();
+        return;
+      }
+    } else {
+      buildFilm();
+      return;
+    }
+  }
+  if (
+    total > FILM_WINDOW_MAX_BOOK &&
+    ((filmWindow.start > 1 && page - filmWindow.start <= 15) ||
+      (filmWindow.end < total && filmWindow.end - page <= 15))
+  )
+    updateFilmWindow(page);
+  if (!markFilmSelected()) {
     buildFilm();
     return;
   }
-  const prev = strip.querySelector(".thumb.selected");
-  if (prev && +prev.dataset.page !== page) prev.classList.remove("selected");
-  const next = strip.querySelector(`.thumb[data-page="${page}"]`);
-  if (!next) {
-    buildFilm();
-    return;
-  }
-  if (!next.classList.contains("selected")) next.classList.add("selected");
-  centerFilmOnPage();
+  // A page turn is a request to see that page, even if the reader was flinging
+  // the strip a moment ago (a jump rebuilds the window, and the browser clamps
+  // the scroll to zero while the old buttons are gone).
+  if (pageChanged) centerFilmOnPage("auto", { force: true });
+  // Anything else (a theme change, a bookmark) only re-centres an idle strip.
+  else if (Date.now() - filmScrolledAt > 900) centerFilmOnPage();
 }
 /** The collapsed shutter's tab says where the reader is. */
 function updateShutterLabel() {
@@ -3108,6 +3363,17 @@ function updateShutterLabel() {
   if (!label) return;
   label.textContent =
     filmstripCollapsed && pdf ? `${page} / ${pdf.numPages}` : "";
+}
+/** Exactly one thumbnail carries the mark, whichever path rebuilt the strip. */
+function markFilmSelected() {
+  const strip = $("#filmstrip");
+  if (!strip) return false;
+  const next = strip.querySelector(`.thumb[data-page="${page}"]`);
+  if (!next) return false;
+  for (const el of strip.querySelectorAll(".thumb.selected"))
+    if (el !== next) el.classList.remove("selected");
+  if (!next.classList.contains("selected")) next.classList.add("selected");
+  return true;
 }
 function updateFilmMarkers() {
   const strip = $("#filmstrip");
@@ -3461,9 +3727,19 @@ async function showHome() {
   state = null;
   ready = false;
   clearStageSurfaces();
+  destroyScrollStack();
+  clearTimeout(scrollHudTimer);
+  scrollHudTimer = 0;
   setRailActive("library");
   document.body.classList.add("at-home");
-  document.body.classList.remove("focus-mode", "focus-filmstrip");
+  document.body.classList.remove(
+    "focus-mode",
+    "focus-filmstrip",
+    "scroll-layout",
+    "scroll-hud-open",
+    "scroll-thumbs-open",
+  );
+  delete document.body.dataset.strip;
   clearSelection();
   closeToc();
   closeReaderTools();
@@ -4916,24 +5192,30 @@ function openReaderTools() {
   };
   $("#toolGoToPage").onclick = () => {
     close();
-    const pageDialog = dialog(
-      "Go to page",
-      `<p class="muted">Enter a page from 1 to ${pdf.numPages}.</p><label class="field-label" for="focusPageInput">PAGE NUMBER</label><input id="focusPageInput" class="full-input" type="number" min="1" max="${pdf.numPages}" value="${page}">`,
-      `<button id="cancelFocusPage" class="secondary">Cancel</button><button id="goToFocusPage" class="primary">Go to page</button>`,
-    );
-    $("#focusPageInput").focus();
-    $("#focusPageInput").select();
-    $("#cancelFocusPage").onclick = () => pageDialog.close();
-    $("#goToFocusPage").onclick = run(async () => {
-      const target = Number($("#focusPageInput").value);
-      if (!Number.isInteger(target) || target < 1 || target > pdf.numPages) {
-        toast(`Choose a page from 1 to ${pdf.numPages}.`);
-        return;
-      }
-      await go(target);
-      pageDialog.close();
-    });
+    openGoToPageDialog();
   };
+}
+
+/** The one "Go to page" dialog: the rail's page chip and the tools both use it. */
+function openGoToPageDialog() {
+  if (!pdf) return;
+  const pageDialog = dialog(
+    "Go to page",
+    `<p class="muted">Enter a page from 1 to ${pdf.numPages}.</p><label class="field-label" for="focusPageInput">PAGE NUMBER</label><input id="focusPageInput" class="full-input" type="number" min="1" max="${pdf.numPages}" value="${page}">`,
+    `<button id="cancelFocusPage" class="secondary">Cancel</button><button id="goToFocusPage" class="primary">Go to page</button>`,
+  );
+  $("#focusPageInput").focus();
+  $("#focusPageInput").select();
+  $("#cancelFocusPage").onclick = () => pageDialog.close();
+  $("#goToFocusPage").onclick = run(async () => {
+    const target = Number($("#focusPageInput").value);
+    if (!Number.isInteger(target) || target < 1 || target > pdf.numPages) {
+      toast(`Choose a page from 1 to ${pdf.numPages}.`);
+      return;
+    }
+    await go(target);
+    pageDialog.close();
+  });
 }
 
 const tutorialSteps = [
@@ -5776,6 +6058,28 @@ window.addEventListener("resize", () => {
     if (!$("#reference").hidden) fitReferenceCanvas();
     clearPageCache();
     dropComposites();
+    // The strip's buttons change width at the phone breakpoint, so the virtual
+    // track has to be re-measured with them.
+    if (!$("#filmstrip").hidden) {
+      measureFilmMetrics();
+      applyFilmSpacers();
+      centerFilmOnPage();
+    }
+    if (isScrollMode()) {
+      // A rotation changes the column width, and every live raster in the strip
+      // was drawn at the old one. Rebuild at the new width and put the reader
+      // back on the page they were on.
+      const keep = page;
+      destroyScrollStack();
+      render()
+        .then(() => {
+          if (!isScrollMode() || pdf == null || page !== keep) return;
+          scrollToSlot(keep, false);
+          syncScrollChrome();
+        })
+        .catch(fail);
+      return;
+    }
     render().catch(fail);
   }, 250);
 });
@@ -6127,15 +6431,223 @@ function scrollStackEl() {
 }
 /** Slots are sized from the paper's own shape, so they can be laid out before
  * any of them has been rasterised. */
+function scrollPageWidth() {
+  const stack = scrollStackEl();
+  const base = Math.max(120, Math.round(stack?.clientWidth || innerWidth));
+  // A zoomed strip scales its column: the raster has to follow the CSS width
+  // the page is actually drawn at, or zooming in only magnifies a blur.
+  return Math.round(Math.min(base, 860) * Math.max(1, zoom));
+}
+/**
+ * Zoom the strip. `--scroll-zoom` drives the layout and the rasters together;
+ * they are rebuilt once the pinch has settled, not on every frame of it.
+ */
+let scrollZoomTimer = 0;
+function setScrollZoom(next, { settle = true } = {}) {
+  if (!isScrollMode()) return;
+  const clamped = Math.max(1, Math.min(3, Number(next) || 1));
+  if (Math.abs(clamped - zoom) < 0.01) return;
+  zoom = clamped;
+  const viewport = $("#bookViewport");
+  viewport.style.setProperty("--scroll-zoom", String(clamped));
+  viewport.classList.toggle("strip-zoomed", clamped > 1.01);
+  updateScrollChip();
+  if (!settle) return;
+  clearTimeout(scrollZoomTimer);
+  scrollZoomTimer = setTimeout(refreshScrollRasters, 200);
+}
+function resetScrollZoom() {
+  if (!isScrollMode()) return;
+  zoom = 1;
+  $("#bookViewport").style.setProperty("--scroll-zoom", "1");
+  $("#bookViewport").classList.remove("strip-zoomed");
+  updateScrollChip();
+  refreshScrollRasters();
+}
+$("#bookViewport").addEventListener(
+  "wheel",
+  (event) => {
+    if (!isScrollMode() || !(event.ctrlKey || event.metaKey)) return;
+    event.preventDefault();
+    setScrollZoom(zoom - Math.sign(event.deltaY) * 0.25, { settle: false });
+    clearTimeout(scrollZoomTimer);
+    scrollZoomTimer = setTimeout(refreshScrollRasters, 200);
+  },
+  { passive: false },
+);
+/* Two fingers on a strip zoom it. One finger still scrolls, and a double-tap
+ * still belongs to the rail — the two never compete. */
+const scrollPointers = new Map();
+let scrollPinch = null;
+$("#scrollStack").addEventListener(
+  "pointerdown",
+  (event) => {
+    if (!isScrollMode()) return;
+    scrollPointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (scrollPointers.size === 2) {
+      const [a, b] = [...scrollPointers.values()];
+      scrollPinch = {
+        start: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+        zoom,
+      };
+    }
+  },
+  { passive: true },
+);
+$("#scrollStack").addEventListener(
+  "pointermove",
+  (event) => {
+    if (!scrollPointers.has(event.pointerId)) return;
+    scrollPointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (!scrollPinch || scrollPointers.size < 2) return;
+    const [a, b] = [...scrollPointers.values()];
+    const distance = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
+    setScrollZoom((scrollPinch.zoom * distance) / scrollPinch.start, {
+      settle: false,
+    });
+  },
+  { passive: true },
+);
+const endScrollPointer = (event) => {
+  if (!scrollPointers.has(event.pointerId)) return;
+  scrollPointers.delete(event.pointerId);
+  if (scrollPinch && scrollPointers.size < 2) {
+    scrollPinch = null;
+    clearTimeout(scrollZoomTimer);
+    scrollZoomTimer = setTimeout(refreshScrollRasters, 160);
+  }
+};
+$("#scrollStack").addEventListener("pointerup", endScrollPointer, {
+  passive: true,
+});
+$("#scrollStack").addEventListener("pointercancel", endScrollPointer, {
+  passive: true,
+});
 function scrollAspect() {
   const known = cache.get(page)?.aspect || cache.get(1)?.aspect;
   return known || 0.737;
+}
+/** Is this raster still owned by the page cache? */
+function entryIsCached(entry) {
+  for (const value of cache.values()) if (value === entry) return true;
+  return false;
+}
+/** Let go of a slot's rasters. A raster the page cache still owns stays. */
+function releaseScrollSlotImage(slot) {
+  if (!slot) return;
+  if (slot.canvas) {
+    releaseCanvas(slot.canvas);
+    slot.canvas.remove();
+    slot.canvas = null;
+  }
+  if (slot.preserve) {
+    resetPreserveLayer(slot.preserve);
+    slot.preserve.remove();
+    slot.preserve = null;
+  }
+  if (slot.text) slot.text.replaceChildren();
+  if (slot.hl) slot.hl.replaceChildren();
+  if (slot.search) slot.search.replaceChildren();
+  if (slot.selection) slot.selection.replaceChildren();
+  const entry = slot.entry;
+  slot.entry = null;
+  slot.doc = null;
+  if (!entry || entryIsCached(entry)) return;
+  releaseCanvas(entry.canvas);
+  try {
+    entry.pdfPage?.cleanup?.();
+  } catch {
+    /* already released */
+  }
+}
+/** The page numbers with something on screen right now. */
+function scrollVisibleSet() {
+  const stack = scrollStackEl();
+  if (!stack || !scrollSlots.size) return [];
+  const top = stack.scrollTop,
+    bottom = top + stack.clientHeight;
+  const list = [];
+  for (const [n, slot] of scrollSlots) {
+    if (!slot.el) continue;
+    if (slot.el.offsetTop + slot.el.offsetHeight < top) continue;
+    if (slot.el.offsetTop > bottom) continue;
+    list.push(n);
+  }
+  return list;
+}
+/**
+ * A book this long is not mounted page by page.
+ *
+ * 8,000 slots is 8,000 layout boxes, and every scroll event measured all of
+ * them. Up to SCROLL_VIRTUAL_MAX the whole book is in the DOM (the common case,
+ * and what selection, search and the text layer expect); past it only the
+ * pages near the reader exist, with spacers standing in for the rest.
+ */
+const SCROLL_VIRTUAL_MAX = 300;
+const SCROLL_WINDOW = 120;
+let scrollSpan = { start: 1, end: 0 };
+let scrollGen = 0;
+const scrollPending = new Map();
+function scrollWindow(max) {
+  return Math.max(60, Math.min(SCROLL_WINDOW, max));
+}
+function scrollRange(center = page) {
+  const total = pdf?.numPages || 0;
+  if (!total) return { start: 1, end: 0 };
+  if (total <= SCROLL_VIRTUAL_MAX) return { start: 1, end: total };
+  const size = scrollWindow(SCROLL_WINDOW);
+  const half = Math.floor(size / 2);
+  const start = Math.max(1, Math.min(center - half, total - size + 1));
+  return { start, end: Math.min(total, start + size - 1) };
+}
+function scrollSlotPitch() {
+  const stack = scrollStackEl();
+  const slot = scrollSlots.values().next().value?.el;
+  if (slot?.offsetHeight) {
+    const gap = parseFloat(getComputedStyle(slot).marginTop || "0") || 0;
+    return slot.offsetHeight + gap;
+  }
+  const aspect = scrollAspect() || 0.737;
+  const width = Math.min(Math.max(120, stack?.clientWidth || innerWidth), 860);
+  return Math.max(40, Math.round(width / aspect));
+}
+function scrollSpacers() {
+  const stack = scrollStackEl();
+  return {
+    stack,
+    top: stack?.querySelector(".scroll-spacer-top"),
+    bottom: stack?.querySelector(".scroll-spacer-bottom"),
+  };
+}
+/** Spacers put page k back at its true offset in the whole book. */
+function applyScrollSpacers() {
+  const { top, bottom } = scrollSpacers();
+  const total = pdf?.numPages || 0;
+  const { start, end } = scrollSpan;
+  const pitch = scrollSlotPitch();
+  if (top) {
+    top.hidden = !(start > 1);
+    top.style.height = start > 1 ? `${(start - 1) * pitch}px` : "0px";
+  }
+  if (bottom) {
+    const after = end > 0 ? total - end : 0;
+    bottom.hidden = !(after > 0);
+    bottom.style.height = after > 0 ? `${after * pitch}px` : "0px";
+  }
+}
+function makeScrollSlot(n, aspect) {
+  const slot = document.createElement("div");
+  slot.className = "scroll-page";
+  slot.dataset.page = String(n);
+  slot.style.aspectRatio = String(aspect);
+  return slot;
 }
 async function buildScrollStack() {
   const stack = scrollStackEl();
   if (!stack || !pdf) return;
   destroyScrollStack();
   stack.hidden = false;
+  scrollGen += 1;
   // The page's own shape, read from the document rather than from a raster that
   // may not exist yet: slots laid out on a guess jumped when they were painted.
   let aspect = scrollAspect();
@@ -6153,24 +6665,44 @@ async function buildScrollStack() {
   } catch {
     /* the fallback aspect is good enough to lay out a slot */
   }
+  const total = pdf.numPages;
+  scrollSpan = scrollRange(page);
+  // The sampled shape is known now, so the strip can drop its seams before it
+  // paints its first page.
+  document.body.dataset.strip = "";
+  applyStripFlag();
   const frag = document.createDocumentFragment();
-  for (let n = 1; n <= pdf.numPages; n += 1) {
-    const slot = document.createElement("div");
-    slot.className = "scroll-page";
-    slot.dataset.page = String(n);
-    slot.style.aspectRatio = String(aspect);
-    frag.append(slot);
+  if (scrollSpan.start > 1 || scrollSpan.end < total) {
+    const spacer = document.createElement("div");
+    spacer.className = "scroll-spacer scroll-spacer-top";
+    frag.append(spacer);
+  }
+  for (let n = scrollSpan.start; n <= scrollSpan.end; n += 1)
+    frag.append(makeScrollSlot(n, aspect));
+  if (scrollSpan.start > 1 || scrollSpan.end < total) {
+    const spacer = document.createElement("div");
+    spacer.className = "scroll-spacer scroll-spacer-bottom";
+    frag.append(spacer);
   }
   stack.append(frag);
   scrollSlots.clear();
-  for (const el of stack.querySelectorAll(".scroll-page"))
+  for (const el of stack.querySelectorAll(".scroll-page")) {
+    el.style.aspectRatio = String(aspect);
     scrollSlots.set(+el.dataset.page, {
       el,
       canvas: null,
       hl: null,
       preserve: null,
+      text: null,
+      search: null,
+      selection: null,
+      ui: null,
+      entry: null,
       doc: null,
+      textQueued: false,
     });
+  }
+  applyScrollSpacers();
   scrollObserver = new IntersectionObserver(
     (entries) => {
       for (const item of entries) {
@@ -6189,6 +6721,123 @@ async function buildScrollStack() {
   // turn, on a book whose strip is hundreds of slots.
   scrollDoc = pdf;
 }
+/**
+ * Move the mounted window over a very long book, keeping every mounted page at
+ * its true offset by growing one spacer as the other shrinks: the scroll
+ * position never has to be corrected, because nothing above it moved.
+ */
+function shiftScrollWindow(center, { force = false } = {}) {
+  const stack = scrollStackEl();
+  if (!stack || !pdf) return false;
+  const next = scrollRange(center);
+  if (!next.end) return false;
+  const { start, end } = scrollSpan;
+  if (!force && next.start === start && next.end === end) return false;
+  const overlaps = next.start <= end && next.end >= start && start > 0;
+  if (!overlaps) {
+    // A jump from page 3 to page 900: rebuild the window below the spacers.
+    const aspect = scrollAspect();
+    scrollObserver?.disconnect();
+    for (const [n, slot] of scrollSlots) {
+      releaseScrollSlotImage(slot);
+      slot.el.remove();
+    }
+    scrollSlots.clear();
+    const frag = document.createDocumentFragment();
+    for (let n = next.start; n <= next.end; n += 1)
+      frag.append(makeScrollSlot(n, aspect));
+    const top = stack.querySelector(".scroll-spacer-top");
+    const bottom = stack.querySelector(".scroll-spacer-bottom");
+    const anchor = top || bottom;
+    if (anchor) anchor.after(frag);
+    else stack.append(frag);
+    for (const el of stack.querySelectorAll(".scroll-page")) {
+      el.style.aspectRatio = String(aspect);
+      scrollSlots.set(+el.dataset.page, {
+        el,
+        canvas: null,
+        hl: null,
+        preserve: null,
+        text: null,
+        search: null,
+        selection: null,
+        ui: null,
+        entry: null,
+        doc: null,
+        textQueued: false,
+      });
+      scrollObserver?.observe(el);
+    }
+    scrollSpan = { start: next.start, end: next.end };
+    applyScrollSpacers();
+    return true;
+  }
+  // Incremental: drop the pages that left the window, mount the ones that
+  // entered it, and let the spacers take up the difference.
+  const aspect = scrollAspect();
+  const top = stack.querySelector(".scroll-spacer-top");
+  for (let n = start; n < next.start; n += 1) {
+    const slot = scrollSlots.get(n);
+    if (!slot) continue;
+    releaseScrollSlotImage(slot);
+    slot.el.remove();
+    scrollSlots.delete(n);
+  }
+  for (let n = next.end + 1; n <= end; n += 1) {
+    const slot = scrollSlots.get(n);
+    if (!slot) continue;
+    releaseScrollSlotImage(slot);
+    slot.el.remove();
+    scrollSlots.delete(n);
+  }
+  const insertFirst = (el) => {
+    const first = stack.querySelector(".scroll-page");
+    if (first) first.before(el);
+    else top?.after(el) || stack.append(el);
+  };
+  for (let n = next.start; n < start; n += 1) {
+    const el = makeScrollSlot(n, aspect);
+    insertFirst(el);
+    scrollSlots.set(n, {
+      el,
+      canvas: null,
+      hl: null,
+      preserve: null,
+      text: null,
+      search: null,
+      selection: null,
+      ui: null,
+      entry: null,
+      doc: null,
+      textQueued: false,
+    });
+    scrollObserver?.observe(el);
+  }
+  let tail = stack.querySelector(".scroll-page:last-of-type");
+  for (let n = end + 1; n <= next.end; n += 1) {
+    const el = makeScrollSlot(n, aspect);
+    if (tail && tail.parentElement === stack) tail.after(el);
+    else stack.append(el);
+    tail = el;
+    scrollSlots.set(n, {
+      el,
+      canvas: null,
+      hl: null,
+      preserve: null,
+      text: null,
+      search: null,
+      selection: null,
+      ui: null,
+      entry: null,
+      doc: null,
+      textQueued: false,
+    });
+    scrollObserver?.observe(el);
+  }
+  scrollSpan = { start: next.start, end: next.end };
+  applyScrollSpacers();
+  return true;
+}
 function destroyScrollStack() {
   const stack = scrollStackEl();
   if (scrollObserver) {
@@ -6198,129 +6847,56 @@ function destroyScrollStack() {
   stack?.removeEventListener("scroll", onScrollStackScroll);
   scrollSyncTimer && clearTimeout(scrollSyncTimer);
   scrollSyncTimer = 0;
-  for (const slot of scrollSlots.values()) {
-    if (slot.canvas) releaseCanvas(slot.canvas);
-    if (slot.hl) releaseCanvas(slot.hl);
-    if (slot.preserve) releaseCanvas(slot.preserve);
-    try {
-      slot.entry?.pdfPage?.cleanup?.();
-    } catch {
-      /* already released */
-    }
-  }
+  scrollJumpLockUntil = 0;
+  scrollGen += 1;
+  scrollPending.clear();
+  for (const slot of scrollSlots.values()) releaseScrollSlotImage(slot);
   scrollSlots.clear();
+  scrollSpan = { start: 1, end: 0 };
   if (stack) {
     stack.hidden = true;
     stack.replaceChildren();
   }
   scrollDoc = null;
 }
-function scrollPageWidth() {
-  const stack = scrollStackEl();
-  return Math.max(120, Math.round(stack?.clientWidth || innerWidth));
-}
-/** One slot: the page raster (theme through a CSS canvas filter, exactly as the
- * paper canvas gets it), its highlights and its preserved-image layer. */
-async function paintScrollPage(n) {
-  const slot = scrollSlots.get(n);
-  if (!slot || !pdf) return null;
-  if (slot.canvas && slot.doc === pdf) return slot;
-  const doc = pdf;
-  const entry = await getPageCanvas(n, Math.min(zoom, 2));
-  if (!entry) return null;
-  if (pdf !== doc || !scrollSlots.has(n)) {
-    releaseEntry(entry);
-    return null;
-  }
-  const crop = rememberCrop(n, entry);
-  const canvas = slot.canvas || document.createElement("canvas");
-  canvas.className = "scroll-canvas";
-  paintEntry(canvas, entry, crop);
-  // The theme is a filter on the raster, so a slot already on screen can follow
-  // a theme change without being rasterised again.
-  canvas.style.filter = themeFilter();
-  slot.el.style.aspectRatio = `${canvas.width} / ${canvas.height}`;
-  if (!canvas.isConnected) slot.el.append(canvas);
-  const hl = slot.hl || document.createElement("canvas");
-  hl.className = "scroll-highlights";
-  hl.width = canvas.width;
-  hl.height = canvas.height;
-  const hctx = hl.getContext("2d");
-  hctx.clearRect(0, 0, hl.width, hl.height);
-  drawScrollHighlights(hctx, n, hl.width, hl.height, crop);
-  if (!hl.isConnected) slot.el.append(hl);
-  const preserve = slot.preserve || document.createElement("canvas");
-  preserve.className = "image-preserve-layer";
-  if (!preserve.isConnected) slot.el.append(preserve);
-  await paintPreserveLayer(preserve, n, entry, crop);
-  slot.canvas = canvas;
-  slot.hl = hl;
-  slot.preserve = preserve;
-  slot.entry = entry;
-  slot.doc = doc;
-  evictScrollPages(n);
-  return slot;
-}
-/** Highlights are stored in untrimmed page coordinates, like everywhere else. */
-function drawScrollHighlights(ctx, n, w, h, crop) {
-  for (const item of state?.textHighlights?.[n] || []) {
-    ctx.save();
-    ctx.globalAlpha = 0.42;
-    ctx.fillStyle = item.color;
-    for (const rect of item.rects || []) {
-      const r = cropRect(rect, crop);
-      ctx.fillRect(r.x * w, r.y * h, r.w * w, r.h * h);
-    }
-    ctx.restore();
-  }
-}
-/** Four or five live rasters is all a phone can hold; anything further than
- * three pages from the reader is dropped and will be drawn again on the way
- * back. */
-function evictScrollPages(center) {
-  for (const [n, slot] of scrollSlots) {
-    if (!slot.canvas || Math.abs(n - center) <= 2) continue;
-    releaseCanvas(slot.canvas);
-    slot.canvas.remove();
-    if (slot.hl) {
-      releaseCanvas(slot.hl);
-      slot.hl.remove();
-    }
-    if (slot.preserve) {
-      releaseCanvas(slot.preserve);
-      slot.preserve.remove();
-    }
-    slot.canvas = slot.hl = slot.preserve = null;
-    slot.doc = null;
-    try {
-      slot.entry?.pdfPage?.cleanup?.();
-    } catch {
-      /* already released */
-    }
-    slot.entry = null;
-  }
-}
+/** Where page `n` sits in the strip's scroll space (spacers included). */
 function scrollSlotTop(n) {
   const slot = scrollSlots.get(n);
   const stack = scrollStackEl();
   if (!slot || !stack) return null;
-  return (
-    slot.el.offsetTop -
-    (stack.querySelector(".scroll-page[data-page='1']")?.offsetTop || 0)
-  );
+  const first = stack.querySelector(".scroll-page");
+  return slot.el.offsetTop - (first?.offsetTop || 0);
 }
+/**
+ * A programmatic jump just before a scroll event must not be undone by it:
+ * `syncScrollPosition()` would read whatever page the animation is passing
+ * through and overwrite the page the reader asked for.
+ */
+let scrollJumpLockUntil = 0;
 function scrollToSlot(n, animate = false) {
   const stack = scrollStackEl();
+  if (!stack) return;
+  if (scrollSlots.has(n)) {
+    const slot = scrollSlots.get(n);
+    // The slot is a record (`{ el, canvas, … }`), so its position lives on `el`.
+    // Reading `slot.offsetTop` gave undefined, and `scrollTo({ top: NaN })` is a
+    // no-op: jumping to a page in the strip never went anywhere.
+    scrollJumpLockUntil = Date.now() + (animate ? 450 : 120);
+    stack.scrollTo({
+      top: Math.max(0, slot.el?.offsetTop || 0),
+      behavior: animate ? "smooth" : "auto",
+    });
+    return;
+  }
+  // The page is outside the mounted window: move the window there and let the
+  // spacers put it at its true offset, then scroll to the slot.
+  if (!shiftScrollWindow(n, { force: true })) return;
   const slot = scrollSlots.get(n);
-  if (!stack || !slot) return;
-  // The slot is a record (`{ el, canvas, … }`), so its position lives on `el`.
-  // Reading `slot.offsetTop` gave undefined, and `scrollTo({ top: NaN })` is a
-  // no-op: jumping to a page in the strip never went anywhere.
-  // The stack is the slots' offset parent, so their offsetTop is already the
-  // scroll position they belong at.
+  if (!slot) return;
+  scrollJumpLockUntil = Date.now() + (animate ? 450 : 120);
   stack.scrollTo({
     top: Math.max(0, slot.el?.offsetTop || 0),
-    behavior: animate ? "smooth" : "auto",
+    behavior: "auto",
   });
 }
 function onScrollStackScroll() {
@@ -6330,32 +6906,230 @@ function onScrollStackScroll() {
     syncScrollPosition();
   }, 110);
 }
-/** The page in the middle of the viewport is the page the reader is on. */
+/** The page crossing the middle of the viewport, by binary search on offsetTop. */
+function scrollMiddlePage(stack) {
+  const slots = [...scrollSlots.entries()].sort((a, b) => a[0] - b[0]);
+  if (!slots.length) return page;
+  const middle = stack.scrollTop + stack.clientHeight / 2;
+  let lo = 0,
+    hi = slots.length - 1,
+    best = slots[0][0];
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const el = slots[mid][1].el;
+    const top = el.offsetTop,
+      bottom = top + el.offsetHeight;
+    if (middle < top) hi = mid - 1;
+    else if (middle > bottom) {
+      best = slots[mid][0];
+      lo = mid + 1;
+    } else return slots[mid][0];
+  }
+  return best;
+}
 function syncScrollPosition() {
   const stack = scrollStackEl();
   if (!stack || !scrollSlots.size || !pdf) return;
-  const box = stack.getBoundingClientRect();
-  const middle = box.top + stack.clientHeight / 2;
-  let best = page,
-    bestDistance = Infinity;
-  for (const [n, slot] of scrollSlots) {
-    const r = slot.el.getBoundingClientRect();
-    const distance = Math.abs((r.top + r.bottom) / 2 - middle);
-    if (distance < bestDistance) {
-      bestDistance = distance;
-      best = n;
-    }
+  if (Date.now() < scrollJumpLockUntil) return;
+  const best = scrollMiddlePage(stack);
+  if (best === page) {
+    // Still shed rasters that drifted away from the reader, which is what keeps
+    // the strip to a handful of live canvases during a long scroll.
+    evictScrollPages(page);
+    return;
   }
-  if (best === page) return;
   page = best;
   // The reader's new place decides what may stay in memory, so a fast scroll
   // cannot leave a trail of rasters behind it.
   evictScrollPages(page);
   syncScrollChrome();
   paintScrollPage(page).catch(() => {});
+  const total = pdf.numPages;
+  if (
+    total > SCROLL_VIRTUAL_MAX &&
+    ((scrollSpan.start > 1 && page - scrollSpan.start <= 20) ||
+      (scrollSpan.end < total && scrollSpan.end - page <= 20))
+  )
+    shiftScrollWindow(page);
   scheduleSave();
   updateReadingStats();
   updateTocActive();
+}
+/**
+ * Everything a scroll slot can carry, mounted the first time the slot is
+ * painted: the same layers the paged reader has, so highlights, search, text
+ * selection and per-page UI behave the same in a strip.
+ */
+function mountScrollOverlays(slot) {
+  if (slot.hl) return;
+  const make = (className, hidden = true) => {
+    const div = document.createElement("div");
+    div.className = className;
+    if (hidden) div.setAttribute("aria-hidden", "true");
+    slot.el.append(div);
+    return div;
+  };
+  slot.hl = make("text-highlight-layer");
+  slot.search = make("search-layer", false);
+  slot.selection = make("selection-layer");
+  slot.text = make("text-layer", false);
+  slot.text.setAttribute("aria-label", "Selectable page text");
+  slot.ui = make("page-ui");
+}
+/** The raster plus highlights and search marks for one slot. */
+function paintScrollPageLayers(slot, n) {
+  if (!state) return;
+  renderHighlightOverlays();
+  paintScrollSearch(slot, n);
+}
+function paintScrollSearch(slot, n) {
+  if (!slot?.search || !state) return;
+  slot.search.replaceChildren();
+  if (!searchQuery || !searchHits.length) return;
+  if (!slot.text?.childNodes.length) return;
+  const ranges = rangesForTextMatches(slot.text, searchQuery);
+  if (!ranges.length) return;
+  const box = slot.el.getBoundingClientRect();
+  if (!box.width || !box.height) return;
+  const firstOnPage = searchHits.findIndex((hit) => hit.page === n);
+  if (firstOnPage < 0) return;
+  ranges.forEach((match, index) => {
+    const rects = mergeRects(relativeRects(match.range.getClientRects(), box));
+    projectRects(
+      slot.search,
+      rects,
+      `search-rect${firstOnPage + index === activeSearchHit ? " current" : ""}`,
+    );
+  });
+}
+/** Text for a slot, lazily: the reader's page first, never in bulk. */
+async function queueScrollText(slot, n, entry) {
+  if (!slot?.text || slot.textQueued) return;
+  const pageProxy = entry?.pdfPage || slot.pdfPage;
+  if (!pageProxy) return;
+  slot.textQueued = true;
+  const viewport = pageProxy.getViewport({ scale: 1 });
+  await renderTextLayer(
+    n,
+    { pdfPage: pageProxy, viewport, pdfWidth: viewport.width },
+    slot.text,
+  ).catch(() => {});
+  slot.textQueued = false;
+  paintScrollSearch(slot, n);
+}
+/** Re-raster the slots on screen at the current column width and zoom. */
+function refreshScrollRasters() {
+  for (const n of scrollVisibleSet()) {
+    const slot = scrollSlots.get(n);
+    if (slot) releaseScrollSlotImage(slot);
+  }
+  for (const n of scrollVisibleSet()) paintScrollPage(n).catch(() => {});
+}
+/** One slot: the page raster (theme through a CSS canvas filter, exactly as the
+ * paper canvas gets it), its highlights, text and preserved-image layer. */
+async function paintScrollPage(n, { force = false } = {}) {
+  const slot = scrollSlots.get(n);
+  if (!slot || !pdf) return null;
+  const doc = pdf;
+  if (!force && slot.canvas && slot.doc === doc) return slot;
+  const gen = scrollGen;
+  const pending = scrollPending.get(n);
+  if (pending && !force) return pending;
+  const job = (async () => {
+    const entry = await getPageCanvas(n, Math.min(zoom, 2));
+    if (!entry) return null;
+    if (pdf !== doc || scrollGen !== gen || !scrollSlots.has(n)) {
+      if (!entryIsCached(entry)) {
+        releaseCanvas(entry.canvas);
+        try {
+          entry.pdfPage?.cleanup?.();
+        } catch {
+          /* already released */
+        }
+      }
+      return null;
+    }
+    // Scrolled away while it rendered: mounting it would evict the page the
+    // reader is actually looking at.
+    if (Math.abs(n - page) > 3) {
+      if (!entryIsCached(entry)) {
+        releaseCanvas(entry.canvas);
+        try {
+          entry.pdfPage?.cleanup?.();
+        } catch {
+          /* already released */
+        }
+      }
+      return null;
+    }
+    const crop = rememberCrop(n, entry);
+    const canvas = slot.canvas || document.createElement("canvas");
+    canvas.className = "scroll-canvas";
+    paintEntry(canvas, entry, crop);
+    // The theme is a filter on the raster, so a slot already on screen can
+    // follow a theme change without being rasterised again.
+    canvas.style.filter = themeFilter();
+    slot.el.style.aspectRatio = `${canvas.width} / ${canvas.height}`;
+    if (!canvas.isConnected) slot.el.append(canvas);
+    // Committed before any await: a second call for this page must find the
+    // canvas, not append a duplicate one.
+    slot.canvas = canvas;
+    slot.doc = doc;
+    slot.crop = crop;
+    slot.pdfPage = entry.pdfPage;
+    slot.pdfWidth = entry.pdfWidth;
+    slot.pdfHeight = entry.pdfHeight;
+    slot.entry = entry;
+    mountScrollOverlays(slot);
+    renderHighlightOverlays();
+    queueScrollText(slot, n, entry).catch(() => {});
+    // The preserved pictures are painted from the entry's own pixels while it
+    // is still ours; the layer only exists when a theme actually needs it.
+    const needPreserve = preserveImages && theme !== "original";
+    if (needPreserve) {
+      const layer = slot.preserve || document.createElement("canvas");
+      layer.className = "image-preserve-layer";
+      layer.id = `scrollPreserve-${n}`;
+      layer.setAttribute("aria-hidden", "true");
+      if (!layer.isConnected) slot.el.append(layer);
+      slot.preserve = layer;
+      try {
+        await paintPreserveLayer(layer, n, entry, crop);
+      } catch {
+        /* a failed preserve pass leaves the page themed, which is harmless */
+      }
+    } else if (slot.preserve) {
+      resetPreserveLayer(slot.preserve);
+      slot.preserve = null;
+    }
+    // The slot already shows this raster; the page cache only keeps rasters
+    // near the reader. Everything else is 8–32 MB of GPU texture that nothing
+    // will ever draw again.
+    if (!entryIsCached(entry)) {
+      releaseCanvas(entry.canvas);
+      slot.entry = null;
+      try {
+        entry.pdfPage?.cleanup?.();
+      } catch {
+        /* already released */
+      }
+    }
+    evictScrollPages(page);
+    return slot;
+  })();
+  scrollPending.set(n, job);
+  try {
+    return await job;
+  } finally {
+    if (scrollPending.get(n) === job) scrollPending.delete(n);
+  }
+}
+/** Four or five live rasters is all a phone can hold. */
+function evictScrollPages(center) {
+  for (const [n, slot] of scrollSlots) {
+    if (!slot.canvas || Math.abs(n - center) <= 2) continue;
+    releaseScrollSlotImage(slot);
+  }
 }
 function syncScrollChrome() {
   if (!pdf) return;
@@ -6365,6 +7139,8 @@ function syncScrollChrome() {
   $("#layout span").textContent = layoutLabel();
   syncFilmSelection();
   updateShutterLabel();
+  updateScrollChip();
+  applyStripFlag();
   for (const slot of scrollSlots.values())
     if (slot.canvas) slot.canvas.style.filter = themeFilter();
 }
@@ -6437,6 +7213,7 @@ async function autoDetectStrip() {
   if (!tall && !columnar) return false;
   mode = "scroll";
   state.readingMode = "scroll";
+  document.body.dataset.strip = "on";
   toast(
     "Vertical scroll enabled for this strip/manhwa. Change anytime in Layout.",
   );
@@ -6444,6 +7221,79 @@ async function autoDetectStrip() {
 }
 
 /** Every way in and out of scroll mode goes through here. */
+/* ── the scroll rail ────────────────────────────────────────────────────────
+ * A vertical strip has no page to turn and no margin to spare: the whole
+ * screen is the book. Every control therefore lives in one glass rail pinned to
+ * the right edge, hidden until the reader double-taps the page, and it fades
+ * away again five seconds after they stop touching it.
+ */
+const SCROLL_HUD_MS = 5000;
+const SCROLL_TAP_MS = 300;
+let scrollHudTimer = 0;
+let scrollTap = null;
+function scrollOverlayOpen() {
+  for (const id of [
+    "#focusPanel",
+    "#popover",
+    "#tocDrawer",
+    "#drawer",
+    "#readerSearch",
+    "#selectionActions",
+  ]) {
+    const el = $(id);
+    if (el && !el.hidden) return true;
+  }
+  return !!document.querySelector("dialog[open]");
+}
+function armScrollHudTimer() {
+  clearTimeout(scrollHudTimer);
+  scrollHudTimer = setTimeout(() => {
+    scrollHudTimer = 0;
+    // A menu the reader has open is not idle time: wait for it to close.
+    if (scrollOverlayOpen()) return armScrollHudTimer();
+    hideScrollHud();
+  }, SCROLL_HUD_MS);
+}
+function showScrollHud() {
+  if (!isScrollMode()) return;
+  document.body.classList.add("scroll-hud-open");
+  armScrollHudTimer();
+  updateScrollChip();
+}
+function hideScrollHud() {
+  clearTimeout(scrollHudTimer);
+  scrollHudTimer = 0;
+  document.body.classList.remove("scroll-hud-open");
+}
+function toggleScrollHud() {
+  if (document.body.classList.contains("scroll-hud-open")) hideScrollHud();
+  else showScrollHud();
+}
+/** Keep the rail's page chip honest, and put the zoom reset away at 1x. */
+function updateScrollChip() {
+  const chip = $("#scrollPageChip");
+  if (!chip || !pdf) return;
+  const total = pdf.numPages;
+  chip.hidden = !isScrollMode();
+  chip.innerHTML = `<strong>${page}</strong><span>/${total}</span>`;
+  const reset = $("#scrollZoomReset");
+  if (reset) {
+    reset.hidden = !isScrollMode() || zoom <= 1.01;
+    reset.setAttribute(
+      "aria-label",
+      `Zoom ${zoom.toFixed(1)}× — back to fit width`,
+    );
+    reset.dataset.zoom = zoom.toFixed(1);
+  }
+}
+/**
+ * A tall column of panels gets no seam between them; a book of ordinary pages
+ * keeps its hairline, so two pages never read as one long one.
+ */
+function applyStripFlag() {
+  const strip = isScrollMode() && (stripBook() || (scrollAspect() || 1) < 0.48);
+  document.body.dataset.strip = strip ? "on" : "off";
+}
 function updateReaderModeChrome() {
   const surface = $("#bookSurface"),
     stack = scrollStackEl();
@@ -6451,11 +7301,25 @@ function updateReaderModeChrome() {
   if (surface) surface.hidden = scroll;
   if (stack) stack.hidden = !scroll;
   $("#bookViewport").classList.toggle("scroll-mode", scroll);
-  if (scroll && zoom > 1) {
-    zoom = 1;
+  document.body.classList.toggle("scroll-layout", scroll);
+  applyStripFlag();
+  if (!scroll) {
+    document.body.classList.remove("scroll-hud-open", "scroll-thumbs-open");
+    clearTimeout(scrollHudTimer);
+    scrollHudTimer = 0;
+  }
+  if (scroll) {
+    // The strip honours zoom by scaling its column; the paged surface keeps
+    // its own.
     surface?.style.setProperty("--zoom", 1);
     $("#bookViewport").classList.remove("zoomed");
+    $("#bookViewport").style.setProperty("--scroll-zoom", String(zoom));
+    $("#bookViewport").classList.toggle("strip-zoomed", zoom > 1.01);
+  } else {
+    $("#bookViewport").style.setProperty("--scroll-zoom", "1");
+    $("#bookViewport").classList.remove("strip-zoomed");
   }
+  updateScrollChip();
   if (!scroll && scrollSlots.size) destroyScrollStack();
 }
 
@@ -6487,9 +7351,12 @@ async function pageImageRects(n, entry) {
   if (hit && hit.page === entry.pdfPage) return hit.rects;
   let list;
   try {
+    // Reading an operator list is a raster's worth of worker work on a linked
+    // PDF: the 4 s page timeout fired on 90 MB books and the pictures were
+    // simply dropped.
     const got = await withTimeout(
       entry.pdfPage.getOperatorList(),
-      PAGE_TIMEOUT,
+      RENDER_TIMEOUT,
     );
     if (!got.ok) return [];
     list = got.value;
@@ -6502,12 +7369,13 @@ async function pageImageRects(n, entry) {
   const height = view.height || entry.pdfHeight || 1;
   let ctm = [1, 0, 0, 1, 0, 0];
   const stack = [];
-  const rects = [];
-  const capture = () => {
+  const formStack = [];
+  const raw = [];
+  const capture = (matrix = ctm) => {
     // The page's own viewport transform carries the CropBox origin and the
     // rotation; without it a cropped or rotated page put the pictures a few
     // percent off the marks they belong to.
-    const total = multiplyMatrix(view.transform, ctm);
+    const total = multiplyMatrix(view.transform, matrix);
     const corners = [
       [0, 0],
       [1, 0],
@@ -6523,13 +7391,6 @@ async function pageImageRects(n, entry) {
       x1 = Math.max(...xs),
       y0 = Math.min(...ys),
       y1 = Math.max(...ys);
-    // Both axes are already in raster space (view.transform flips y for us).
-    // A 4x4 spacer or a hairline rule is not a picture: leaving them out keeps
-    // the layer cheap and stops it from re-painting the page's own type.
-    // The corners are fractions of the page here, so the pixel floor is the
-    // fraction times the page.
-    if (Math.min(x1 - x0, 1) * width < IMAGE_MIN_PX) return;
-    if (Math.min(y1 - y0, 1) * height < IMAGE_MIN_PX) return;
     // Clamp the *corners* to the page before measuring the box: clamping x and
     // w one at a time turned a picture hanging off the left edge into a box of
     // the right width in the wrong place.
@@ -6538,9 +7399,11 @@ async function pageImageRects(n, entry) {
       cy0 = Math.max(0, Math.min(1, y0)),
       cy1 = Math.max(0, Math.min(1, y1));
     const rect = { x: cx0, y: cy0, w: cx1 - cx0, h: cy1 - cy0 };
-    if (rect.w <= 0.0005 || rect.h <= 0.0005) return;
-    if (rects.some((r) => sameRect(r, rect))) return;
-    rects.push(rect);
+    if (rect.w <= 0.0004 || rect.h <= 0.0004) return;
+    // A 2 px floor, not the 24 px one: converters slice one illustration into a
+    // stack of thin strips, and each strip on its own is not a picture.
+    if (rect.w * width < 2 || rect.h * height < 2) return;
+    raw.push(rect);
   };
   for (let i = 0; i < list.fnArray.length; i += 1) {
     const fn = list.fnArray[i],
@@ -6551,19 +7414,92 @@ async function pageImageRects(n, entry) {
     else if (fn === OPS.paintImageXObject || fn === OPS.paintInlineImageXObject)
       capture();
     else if (fn === OPS.paintJpegXObject) capture();
+    else if (fn === OPS.paintInlineImageXObjectGroup) capture();
     else if (fn === OPS.paintImageXObjectRepeat) {
-      const count = Array.isArray(args?.[3]) ? args[3].length : 1;
-      for (let k = 0; k < Math.min(count, 64); k += 1) capture();
+      // [objId, scaleX, scaleY, [x0, y0, x1, y1, …]]: every stamp of a tiled
+      // image is drawn with its own matrix, and the old code captured the same
+      // rectangle `count` times at the page's own origin.
+      const sx = Number(args?.[1]) || 1,
+        sy = Number(args?.[2]) || 1,
+        positions = Array.isArray(args?.[3]) ? args[3] : [];
+      const stamps = Math.min(Math.floor(positions.length / 2), 64);
+      for (let k = 0; k < stamps; k += 1)
+        capture(
+          multiplyMatrix(ctm, [
+            sx,
+            0,
+            0,
+            sy,
+            Number(positions[k * 2]) || 0,
+            Number(positions[k * 2 + 1]) || 0,
+          ]),
+        );
     } else if (fn === OPS.paintFormXObjectBegin) {
-      stack.push(ctm);
+      // A form's own save/restore pairs balance inside it; recording the exact
+      // depth means an unbalanced one can no longer corrupt the page's matrix
+      // (which put every later picture in the wrong place).
+      formStack.push({ depth: stack.length, ctm });
       if (Array.isArray(args?.[0])) ctm = multiplyMatrix(ctm, args[0]);
-    } else if (fn === OPS.paintFormXObjectEnd) ctm = stack.pop() || ctm;
+    } else if (fn === OPS.paintFormXObjectEnd) {
+      const saved = formStack.pop();
+      if (saved) {
+        stack.length = saved.depth;
+        ctm = saved.ctm;
+      }
+    }
     // A stencil mask (paintImageMaskXObject / …Repeat) is how PDF.js draws a
     // one-bit glyph or a filled rule: treating those as pictures repainted
     // whole headings and callout boxes in the page's own white on a dark theme.
   }
+  const rects = mergeImageStrips(raw).filter(
+    (r) =>
+      Math.min(r.w, 1) * width >= IMAGE_MIN_PX &&
+      Math.min(r.h, 1) * height >= IMAGE_MIN_PX,
+  );
   imageRects.set(n, { page: entry.pdfPage, rects });
   return rects;
+}
+/**
+ * Glue the horizontal strips of one sliced illustration back into one box.
+ *
+ * A PDF converter that cannot stream an image writes it as a stack of thin
+ * horizontal strips. Any single strip is a few pixels tall and fails every size
+ * test, so the whole illustration vanished from the preserve layer. Aligned,
+ * vertically touching strips (same x and w, gap ≤ 0.5 % of the page) are one
+ * picture.
+ */
+function mergeImageStrips(raw) {
+  const out = [];
+  for (const rect of raw) {
+    if (out.some((r) => sameRect(r, rect))) continue;
+    out.push({ ...rect });
+  }
+  const close = (a, b) => Math.abs(a - b) <= 0.01;
+  let merged = true;
+  while (merged) {
+    merged = false;
+    for (let i = 0; i < out.length && !merged; i += 1) {
+      for (let j = i + 1; j < out.length; j += 1) {
+        const a = out[i],
+          b = out[j];
+        if (!close(a.x, b.x) || !close(a.w, b.w)) continue;
+        const gap = Math.max(a.y, b.y) - Math.min(a.y + a.h, b.y + b.h);
+        if (gap > 0.005) continue;
+        const top = Math.min(a.y, b.y),
+          bottom = Math.max(a.y + a.h, b.y + b.h);
+        out[i] = {
+          x: Math.min(a.x, b.x),
+          y: top,
+          w: Math.max(a.x + a.w, b.x + b.w) - Math.min(a.x, b.x),
+          h: bottom - top,
+        };
+        out.splice(j, 1);
+        merged = true;
+        break;
+      }
+    }
+  }
+  return out;
 }
 function sameRect(a, b) {
   return (
@@ -6581,15 +7517,24 @@ function sameRect(a, b) {
  * is what lets a dark theme keep the photograph and stay dark behind the page.
  */
 function analyzeImageRegion(canvas, rect) {
-  const none = { colourRatio: 0, paperRatio: 1 };
+  const none = {
+    colourRatio: 0,
+    paperRatio: 1,
+    fgColourRatio: 0,
+    fgMidtoneRatio: 0,
+    midBins: 0,
+  };
   if (!canvas?.width || !canvas?.height) return none;
-  const N = 24;
+  const N = 48;
   const probe = document.createElement("canvas");
   probe.width = N;
   probe.height = N;
   const ctx = probe.getContext("2d", { willReadFrequently: true });
   if (!ctx) return none;
   try {
+    // Nearest-neighbour: a bilinear probe averaged black type and white paper
+    // into a fake grey midtone, which is the very signature of real artwork.
+    ctx.imageSmoothingEnabled = false;
     ctx.drawImage(
       canvas,
       Math.round(rect.x * canvas.width),
@@ -6602,20 +7547,44 @@ function analyzeImageRegion(canvas, rect) {
       N,
     );
     const data = ctx.getImageData(0, 0, N, N).data;
-    let colourful = 0,
+    const bins = new Array(16).fill(0);
+    let total = 0,
       paper = 0,
-      total = 0;
+      colourful = 0,
+      fg = 0,
+      fgColour = 0,
+      fgMid = 0;
     for (let i = 0; i < data.length; i += 4) {
       total += 1;
       const r = data[i],
         g = data[i + 1],
         b = data[i + 2];
       const spread = Math.max(r, g, b) - Math.min(r, g, b);
-      if (spread > 28) colourful += 1;
-      if (spread < 28 && Math.min(r, g, b) > 215) paper += 1;
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      if (spread > 24) colourful += 1;
+      if (spread < 22 && Math.min(r, g, b) > 225) {
+        paper += 1;
+        continue;
+      }
+      fg += 1;
+      if (spread > 22) fgColour += 1;
+      if (lum >= 45 && lum <= 215) fgMid += 1;
+      bins[Math.min(15, lum >> 4)] += 1;
     }
     if (!total) return none;
-    return { colourRatio: colourful / total, paperRatio: paper / total };
+    let midBins = 0;
+    if (fg) {
+      // Bins 2…11 are luminance 32…191, the midtones: a shaded drawing fills
+      // five to ten of them, a page of type only ever fills the two ends.
+      for (let k = 2; k <= 11; k += 1) if (bins[k] / fg >= 0.025) midBins += 1;
+    }
+    return {
+      colourRatio: colourful / total,
+      paperRatio: paper / total,
+      fgColourRatio: fg ? fgColour / fg : 0,
+      fgMidtoneRatio: fg ? fgMid / fg : 0,
+      midBins,
+    };
   } catch {
     return none;
   } finally {
@@ -6632,13 +7601,109 @@ function stripBook() {
   return kind === "cbz" || kind === "cbr";
 }
 /**
+ * How many characters of *live, selectable* text sit inside `rect`.
+ *
+ * A margin graphic whose bounding box happens to lie over sixteen lines of body
+ * type was preserved as a black-on-white rectangle pasted across the
+ * paragraph: the pixels of the flattened page include the type, and the type
+ * stays themed everywhere else. Text positions are therefore checked first —
+ * but only for candidates that are already paper-heavy, so dense artwork never
+ * waits on a text extraction.
+ */
+const pageTextRuns = new WeakMap();
+async function textRuns(n, entry) {
+  const page = entry?.pdfPage;
+  if (!page) return [];
+  const hit = pageTextRuns.get(page);
+  if (hit) return hit;
+  let items = [];
+  try {
+    const got = await withTimeout(page.getTextContent(), PAGE_TIMEOUT);
+    if (got.ok) items = got.value?.items || [];
+  } catch {
+    items = [];
+  }
+  const view = page.getViewport({ scale: 1 });
+  const width = view.width || entry.pdfWidth || 1;
+  const height = view.height || entry.pdfHeight || 1;
+  const runs = [];
+  for (const item of items) {
+    const str = typeof item?.str === "string" ? item.str : "";
+    if (!str.trim()) continue;
+    const m = item.transform;
+    if (!Array.isArray(m) || m.length < 6) continue;
+    const total = multiplyMatrix(view.transform, m);
+    runs.push({
+      x: total[4] / width,
+      y: total[5] / height,
+      chars: str.length,
+    });
+  }
+  pageTextRuns.set(page, runs);
+  return runs;
+}
+async function textCharsInRect(n, entry, rect) {
+  const runs = await textRuns(n, entry);
+  if (!runs.length) return 0;
+  // Inset the box, so a caption in the margin beside a figure cannot veto it.
+  const x0 = rect.x + 0.008,
+    x1 = rect.x + rect.w - 0.008,
+    y0 = rect.y + 0.008,
+    y1 = rect.y + rect.h - 0.008;
+  let chars = 0;
+  for (const run of runs)
+    if (run.x > x0 && run.x < x1 && run.y > y0 && run.y < y1)
+      chars += run.chars;
+  return chars;
+}
+/** Is this rectangle a picture the reader must keep, or part of the paper? */
+function isPhotoOrArtwork(
+  rect,
+  stats,
+  { comic = false, textCharsInside = 0 } = {},
+) {
+  if (comic) return true;
+  const area = rect.w * rect.h;
+  const aspect = Math.max(
+    rect.w / Math.max(1e-4, rect.h),
+    rect.h / Math.max(1e-4, rect.w),
+  );
+  // 1. A banner, a rule, a decorative margin strip: paper with a pattern on it.
+  if (aspect >= 3.8 && stats.paperRatio >= 0.4) return false;
+  // 2. Dense opaque colour: a photograph, a cover, a painted panel.
+  if (stats.paperRatio < 0.35 && stats.colourRatio >= 0.2) return true;
+  // 3. Dense opaque greyscale: a B&W plate, a pencil illustration, a manga page.
+  if (
+    stats.paperRatio < 0.48 &&
+    stats.fgMidtoneRatio >= 0.4 &&
+    stats.midBins >= 4
+  )
+    return true;
+  // 4. Artwork on white paper — a character drawing, a white-background cover, a
+  //    shaded figure. Type on paper and flat single-tint diagrams fail here.
+  if (
+    stats.paperRatio < 0.82 &&
+    textCharsInside < 45 &&
+    stats.fgMidtoneRatio >= 0.35 &&
+    stats.midBins >= 4
+  ) {
+    if (area >= 0.45 && stats.paperRatio >= 0.5)
+      return (
+        stats.midBins >= 5 ||
+        (stats.midBins >= 4 && stats.fgColourRatio >= 0.12)
+      );
+    return true;
+  }
+  return false;
+}
+/**
  * The rectangles on this page that must keep their own colours.
  *
  * A white-paper textbook page is mostly paper with black type and a coloured
  * border: preserving it turned a whole scanned page blinding white in dark
- * mode. The size of the region and how much of it is paper decide: a large
- * raster has to be real artwork, a medium one has to be more than a text
- * callout, and a small figure only has to be something.
+ * mode. Greyscale illustration, on the other hand, used to be inverted because
+ * the old rule asked for colour — a pencil drawing has none. Width, paper and
+ * tonal spread now decide, together with whether live text sits inside the box.
  */
 async function preservedRects(n, entry) {
   if (!preserveImages || theme === "original") return [];
@@ -6647,21 +7712,16 @@ async function preservedRects(n, entry) {
   const comic = stripBook();
   const kept = [];
   for (const rect of rects) {
-    const area = rect.w * rect.h;
-    const { colourRatio, paperRatio } = analyzeImageRegion(entry.canvas, rect);
-    if (area >= 0.4) {
-      // A full-bleed cover, a photograph, a comic panel — or a scan of paper.
-      if (comic || (paperRatio < 0.55 && colourRatio >= 0.15)) kept.push(rect);
+    const stats = analyzeImageRegion(entry.canvas, rect);
+    // Opaque colour needs no text check: a photograph is never a paragraph.
+    if (stats.paperRatio < 0.35 && stats.colourRatio >= 0.2) {
+      if (isPhotoOrArtwork(rect, stats, { comic })) kept.push(rect);
       continue;
     }
-    if (area >= 0.12) {
-      // A white box with a few words in it is a callout, not a picture.
-      if (!(paperRatio >= 0.7 && colourRatio < 0.15)) kept.push(rect);
-      continue;
-    }
-    // A discrete figure: a drawing on white paper counts, a blank spacer does
-    // not.
-    if (paperRatio < 0.92) kept.push(rect);
+    const textCharsInside =
+      stats.paperRatio >= 0.35 ? await textCharsInRect(n, entry, rect) : 0;
+    if (isPhotoOrArtwork(rect, stats, { comic, textCharsInside }))
+      kept.push(rect);
   }
   return kept;
 }
@@ -6733,6 +7793,9 @@ async function paintPreserveLayer(canvas, n, entry, crop, stamp = null) {
  */
 const preserveQueue = new Map();
 let preserveTimer = 0;
+// True while a preserve job is in the air. Prefetching and thumbnails wait for
+// it: the worker is single-threaded and the page on screen comes first.
+let preserveRunning = false;
 // What each layer is *meant* to show, and what it actually shows. They differ
 // only while a job is queued or in the air; comparing them is how a late
 // operator list is stopped from painting the page before this one.
@@ -6795,28 +7858,80 @@ function schedulePreserveLayer(canvas, n, entry, crop) {
   releaseCanvas(canvas);
   preservePainted.delete(id);
   preserveQueue.set(id, { canvas, n, entry, crop, stamp });
+  // When this page's picture rectangles are already known there is nothing to
+  // wait for: painting on the next frame turns the page straight into its final
+  // state instead of flashing an inverted sheet for a quarter of a second first.
+  const known = imageRects.get(n)?.page === entry?.pdfPage;
+  if (known && !turning && !curl.running) {
+    flushPreserveLayer();
+    return;
+  }
   clearTimeout(preserveTimer);
-  preserveTimer = setTimeout(flushPreserveLayer, 240);
+  preserveTimer = setTimeout(flushPreserveLayer, 80);
 }
 /** The theme decides whether pictures are preserved at all, so a new theme has
  * to repaint the layer that carries them — even though the page itself only
  * needs a CSS filter. */
+/** Re-theme every mounted strip slot, pictures included. */
+async function refreshScrollPreserve() {
+  for (const [n, slot] of scrollSlots) {
+    if (slot.canvas) slot.canvas.style.filter = themeFilter();
+    if (!slot.canvas) continue;
+    const needed = preserveImages && theme !== "original";
+    if (!needed) {
+      if (slot.preserve) {
+        resetPreserveLayer(slot.preserve);
+        slot.preserve.remove();
+        slot.preserve = null;
+      }
+      continue;
+    }
+    if (!slot.preserve) {
+      const layer = document.createElement("canvas");
+      layer.className = "image-preserve-layer";
+      layer.id = `scrollPreserve-${n}`;
+      layer.setAttribute("aria-hidden", "true");
+      slot.el.append(layer);
+      slot.preserve = layer;
+    }
+    // The slot's canvas is this page's unfiltered raster, so it can stand in
+    // for an entry whose 32 MB canvas has already been released — unless the
+    // page is cropped, in which case the source has to be fetched again.
+    const crop = cropFor(n);
+    const source = slot.entry
+      ? slot.entry
+      : crop
+        ? await getPageCanvas(n, Math.min(zoom, 2)).catch(() => null)
+        : {
+            canvas: slot.canvas,
+            pdfPage: slot.pdfPage,
+            pdfWidth: slot.pdfWidth,
+            pdfHeight: slot.pdfHeight,
+          };
+    if (!source?.canvas) continue;
+    await paintPreserveLayer(slot.preserve, n, source, crop).catch(() => {});
+  }
+  const reference = $("#reference");
+  if (reference && !reference.hidden && referencePage)
+    showReference(referencePage).catch(() => {});
+}
 function refreshPreserve() {
   if (!pdf || !state) return;
   // A strip has its own rasters, each a child of its own slot. The theme is a
   // filter on those, so a theme change has to repaint them in place — the page
   // canvases behind the strip are not what the reader is looking at.
   if (isScrollMode()) {
-    for (const slot of scrollSlots.values()) {
-      const n = Number(slot.el?.dataset.page);
-      if (slot.canvas) slot.canvas.style.filter = themeFilter();
-      if (slot.preserve && slot.entry && n > 0)
-        paintPreserveLayer(slot.preserve, n, slot.entry, cropFor(n)).catch(
-          () => {},
-        );
-    }
+    refreshScrollPreserve().catch(() => {});
+    const reference = $("#reference");
+    if (reference && !reference.hidden && referencePage)
+      showReference(referencePage).catch(() => {});
     return;
   }
+  // The reference window carries a preserve layer of its own; a theme change
+  // has to reach it or it keeps the old paper's pictures.
+  const reference = $("#reference");
+  if (reference && !reference.hidden && referencePage)
+    showReference(referencePage).catch(() => {});
   const entry = cache.get(page);
   if (entry)
     schedulePreserveLayer($("#pdfPreserve"), page, entry, cropFor(page));
@@ -6837,6 +7952,7 @@ async function flushPreserveLayer() {
   }
   for (const [id, queued] of [...preserveQueue]) {
     preserveQueue.delete(id);
+    preserveRunning = true;
     await paintPreserveLayer(
       queued.canvas,
       queued.n,
@@ -6844,6 +7960,7 @@ async function flushPreserveLayer() {
       queued.crop,
       queued.stamp,
     ).catch(() => {});
+    preserveRunning = false;
     // One page per pass: the next one only runs if the reader has stopped
     // moving, so a fast flip never builds a queue of operator lists.
     if (preserveQueue.size) {
@@ -7471,6 +8588,9 @@ document.addEventListener(
     // Nor is a tap on a border strip: the page turns under a finger that never
     // asked to see the toolbar again (1.3).
     if (edgeTapHandledAt >= press.at) return;
+    // In a vertical strip a tap is a tap on the page: the chrome comes back on
+    // a double-tap, and only on a double-tap.
+    if (isScrollMode()) return;
     wakeHUD();
   },
   { passive: true },
@@ -7483,6 +8603,149 @@ document.addEventListener(
   { passive: true },
 );
 document.addEventListener("keydown", wakeHUD);
+
+/* Double-tap anywhere on the strip to reveal the rail; double-tap again to put
+ * it away. Zoom is not on that menu here — a double-tap that zoomed the page
+ * and opened the controls at the same time was unusable. */
+let scrollTapLast = null;
+$("#scrollStack").addEventListener(
+  "pointerdown",
+  (e) => {
+    if (!isScrollMode() || !e.isPrimary) return;
+    scrollTap = { x: e.clientX, y: e.clientY, at: Date.now(), id: e.pointerId };
+  },
+  { passive: true },
+);
+$("#scrollStack").addEventListener(
+  "pointerup",
+  (e) => {
+    if (!isScrollMode() || !scrollTap || scrollTap.id !== e.pointerId) return;
+    const tap = scrollTap;
+    scrollTap = null;
+    const moved = Math.hypot(e.clientX - tap.x, e.clientY - tap.y);
+    if (moved > 10 || Date.now() - tap.at > SCROLL_TAP_MS) return;
+    if (
+      e.target.closest?.(
+        "button, a, input, .text-highlight, .selection-actions",
+      )
+    )
+      return;
+    const now = Date.now();
+    if (
+      scrollTapLast &&
+      now - scrollTapLast.at < 320 &&
+      Math.hypot(tap.x - scrollTapLast.x, tap.y - scrollTapLast.y) < 48
+    ) {
+      scrollTapLast = null;
+      toggleScrollHud();
+      return;
+    }
+    scrollTapLast = { x: tap.x, y: tap.y, at: now };
+  },
+  { passive: true },
+);
+// Touching the rail (or a sheet it opened) is not idleness: restart the clock.
+for (const id of [
+  ".topbar",
+  ".bottom-panel",
+  "#focusPanel",
+  "#popover",
+  "#readerSearch",
+  "#tocDrawer",
+  "#drawer",
+])
+  document.querySelector(id)?.addEventListener(
+    "pointerdown",
+    () => {
+      if (document.body.classList.contains("scroll-hud-open"))
+        armScrollHudTimer();
+    },
+    { passive: true },
+  );
+/* Press and hold a word in the strip and it selects, exactly as on a page; the
+ * same drag-extend and the same actions bar follow. A finger that moves is
+ * scrolling, not selecting, so a 14 px slop cancels the hold. */
+const SCROLL_HOLD_MS = 380;
+const SCROLL_HOLD_SLOP = 14;
+let scrollHold = null;
+$("#scrollStack").addEventListener(
+  "pointerdown",
+  (event) => {
+    if (!isScrollMode() || !event.isPrimary) return;
+    if (scrollPointers.size > 1) return;
+    if (
+      event.target.closest?.(
+        "button, a, input, .text-highlight, .selection-actions",
+      )
+    )
+      return;
+    clearTimeout(scrollHold?.timer);
+    scrollHold = {
+      id: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      timer: setTimeout(() => {
+        scrollHold = null;
+        if (!ready || turning || !isScrollMode()) return;
+        if (!beginSelectionAt(event.clientX, event.clientY, event.pointerId))
+          navigator.vibrate?.(0);
+      }, SCROLL_HOLD_MS),
+    };
+  },
+  { passive: true },
+);
+$("#scrollStack").addEventListener(
+  "pointermove",
+  (event) => {
+    if (selecting && selecting.pointerId === event.pointerId) {
+      extendSelectionTo(event.clientX, event.clientY);
+      return;
+    }
+    if (!scrollHold || scrollHold.id !== event.pointerId) return;
+    if (
+      Math.hypot(event.clientX - scrollHold.x, event.clientY - scrollHold.y) >
+      SCROLL_HOLD_SLOP
+    ) {
+      clearTimeout(scrollHold.timer);
+      scrollHold = null;
+    }
+  },
+  { passive: true },
+);
+const endScrollSelection = (event) => {
+  if (scrollHold?.id === event.pointerId) {
+    clearTimeout(scrollHold.timer);
+    scrollHold = null;
+  }
+  if (selecting && selecting.pointerId === event.pointerId) finishSelection();
+};
+$("#scrollStack").addEventListener("pointerup", endScrollSelection, {
+  passive: true,
+});
+$("#scrollStack").addEventListener("pointercancel", endScrollSelection, {
+  passive: true,
+});
+// A saved highlight in the strip opens the same sheet as one on a page.
+$("#scrollStack").addEventListener("click", (event) => {
+  const mark = event.target.closest?.(".text-highlight[data-highlight]");
+  if (!mark) return;
+  const n = Number(mark.closest(".scroll-page")?.dataset.page);
+  const item = pageHighlights(n).find((h) => h.id === mark.dataset.highlight);
+  if (item) openHighlight(item, n);
+});
+$("#scrollPageChip")?.addEventListener("click", () => openGoToPageDialog());
+$("#scrollThumbsBtn")?.addEventListener("click", (event) => {
+  event.stopPropagation();
+  document.body.classList.toggle("scroll-thumbs-open");
+  if (document.body.classList.contains("scroll-thumbs-open"))
+    setFilmstripCollapsed(false, { persist: false });
+  armScrollHudTimer();
+});
+$("#scrollZoomReset")?.addEventListener("click", () => resetScrollZoom());
+$("#scrollHomeBtn")?.addEventListener("click", () => {
+  hideScrollHud();
+  showHome().catch(fail);
+});
 wakeHUD();
 
 /* ── diagnostics ─────────────────────────────────────────────────────────────
@@ -7523,5 +8786,23 @@ if (/[?&]debug=1\b/.test(location.search)) {
     composite,
     heal: () => healStalledWorker(),
     probe: () => pdfAnswers(),
+    imageRects: async (n) => {
+      const entry = await getPageCanvas(n, 1);
+      if (!entry) return null;
+      const rects = await pageImageRects(n, entry);
+      const out = [];
+      for (const rect of rects)
+        out.push({
+          rect,
+          stats: analyzeImageRegion(entry.canvas, rect),
+          text: await textCharsInRect(n, entry, rect),
+        });
+      return out;
+    },
+    keepRects: async (n) => {
+      const entry = await getPageCanvas(n, 1);
+      if (!entry) return null;
+      return (await preservedRects(n, entry)).map((r) => ({ ...r }));
+    },
   };
 }

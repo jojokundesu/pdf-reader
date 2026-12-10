@@ -3284,6 +3284,16 @@ body {
   touch-action: pan-x;
 }
 
+/* The virtual track: two invisible spans stand in for the pages that are not
+   mounted, so page k sits at (k - 1) x pitch whether it exists in the DOM or
+   not, and the scrollbar spans the whole book. */
+.film-spacer {
+  flex: 0 0 auto;
+  pointer-events: none;
+  height: 1px;
+  align-self: center;
+}
+
 @media (max-width: 620px) {
   .home-grid {
     grid-template-columns: 1fr;
@@ -4057,4 +4067,194 @@ body[data-strip="on"] .scroll-page + .scroll-page {
 }
 .reference-body {
   position: relative;
+}
+
+/* ── 3.1 the strip's right-hand rail ─────────────────────────────────────────
+   A vertical strip has no page to turn and no margin to spare, so the whole
+   screen is the book. Every control lives in one glass rail pinned to the right
+   edge, hidden until the reader double-taps the page, and it fades away five
+   seconds after they stop touching it. Nothing here is `display: none`: the
+   strip, the dock and the strip's own buttons stay in the DOM (and keep their
+   handlers, their state and their tests) — they are simply transparent and out
+   of the way. */
+body.scroll-layout .topbar {
+  position: fixed;
+  right: max(10px, env(safe-area-inset-right));
+  top: 50%;
+  left: auto;
+  bottom: auto;
+  width: 52px;
+  height: auto;
+  max-height: calc(
+    100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 24px
+  );
+  overflow-y: auto;
+  scrollbar-width: none;
+  padding: 8px 6px;
+  border: 1px solid #c9dda630;
+  border-radius: 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  background: #101916eb;
+  box-shadow: 0 12px 36px #000a;
+  backdrop-filter: blur(16px);
+  transform: translateY(-50%) translateX(0);
+  z-index: 35;
+  transition:
+    opacity 0.28s ease,
+    transform 0.28s ease;
+}
+body.scroll-layout .topbar::-webkit-scrollbar {
+  display: none;
+}
+body.scroll-layout:not(.scroll-hud-open) .topbar {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-50%) translateX(14px);
+}
+/* The rail is the tool column, not a letterhead. */
+body.scroll-layout .topbar .wordmark,
+body.scroll-layout .topbar .breadcrumb,
+body.scroll-layout .topbar .vault-pill,
+body.scroll-layout .topbar .import-btn,
+body.scroll-layout .workspace-header,
+body.scroll-layout .reader-toolbar,
+body.scroll-layout .stage-caption,
+body.scroll-layout .rail {
+  display: none !important;
+}
+body.scroll-layout .top-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+}
+body.scroll-layout .toc-btn {
+  margin: 0;
+}
+body.scroll-layout .topbar .top-icon,
+body.scroll-layout .topbar .toc-btn,
+body.scroll-layout .topbar .scroll-only-btn {
+  width: 40px;
+  height: 40px;
+  border-radius: 11px;
+  flex: 0 0 auto;
+}
+/* Buttons that only exist in a strip. */
+.scroll-only-btn,
+.scroll-page-chip,
+.scroll-rail-rule {
+  display: none;
+}
+body.scroll-layout .scroll-only-btn {
+  display: inline-flex;
+}
+body.scroll-layout .scroll-page-chip {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
+  width: 40px;
+  padding: 4px 0;
+  border: 1px solid #ffffff14;
+  border-radius: 11px;
+  background: #ffffff08;
+  color: #d8e6cf;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.05;
+}
+body.scroll-layout .scroll-page-chip strong {
+  font-size: 13px;
+  font-weight: 650;
+}
+body.scroll-layout .scroll-page-chip span {
+  font-size: 9px;
+  color: #a9c39a;
+}
+body.scroll-layout .scroll-rail-rule {
+  display: block;
+  width: 24px;
+  height: 1px;
+  background: #ffffff18;
+  flex: 0 0 auto;
+}
+/* The dock of a strip is a drawer: shut until the rail's thumbnails button
+   opens it, so a double-tap reveals the rail and nothing else. */
+body.scroll-layout:not(.scroll-thumbs-open) .bottom-panel {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(12px);
+}
+body.scroll-layout .bottom-panel {
+  transition:
+    opacity 0.28s ease,
+    transform 0.28s ease;
+}
+body.scroll-layout .stage {
+  padding: 0;
+}
+body.scroll-layout .book-viewport {
+  height: 100dvh;
+}
+body.scroll-layout .scroll-stack {
+  padding-bottom: max(48px, env(safe-area-inset-bottom));
+}
+body.scroll-thumbs-open .scroll-stack {
+  padding-bottom: 104px;
+}
+/* Menus open beside the rail, never under it. */
+body.scroll-layout #popover {
+  right: 72px;
+}
+body.scroll-layout #focusPanel {
+  right: 72px;
+}
+@media (max-width: 700px) {
+  body.scroll-layout #popover,
+  body.scroll-layout #focusPanel {
+    right: 0;
+  }
+}
+
+/* ── 3.3.7 zoom in a strip ──────────────────────────────────────────────────
+   The column scales with --scroll-zoom; at 1x the strip never scrolls
+   sideways, and above it the sideways scroll is the pan. */
+body.scroll-layout .scroll-page {
+  width: calc(min(100%, 860px) * var(--scroll-zoom, 1));
+}
+body.scroll-layout .scroll-stack.strip-zoomed {
+  overflow-x: auto;
+}
+/* ── 3.3.6 a strip slot carries the same layers as a page ──────────────────── */
+.scroll-page > .text-layer,
+.scroll-page > .search-layer,
+.scroll-page > .selection-layer,
+.scroll-page > .text-highlight-layer,
+.scroll-page > .page-ui {
+  position: absolute;
+  inset: 0;
+}
+.scroll-page > .text-highlight-layer {
+  z-index: 2;
+}
+.scroll-page > .search-layer {
+  z-index: 3;
+  pointer-events: none;
+}
+.scroll-page > .selection-layer {
+  z-index: 4;
+  pointer-events: none;
+}
+.scroll-page > .text-layer {
+  z-index: 2;
+  opacity: 0.001;
+}
+.scroll-page > .page-ui {
+  z-index: 5;
+  pointer-events: none;
 }
