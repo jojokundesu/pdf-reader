@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
-import { launch } from "./browser.mjs";
+import { launch, waitUntil } from "./browser.mjs";
 import { PDFDocument } from "pdf-lib";
 
 mkdirSync("test-results", { recursive: true });
@@ -215,18 +215,36 @@ await openFirstBook();
     pass("going Home survives a destroy() that never settles");
 
   // The shelf's book cards must open the next book, not hang on the dead one.
-  await page.evaluate(() => {
-    const card = [...document.querySelectorAll("#homeGrid .home-book")].find(
-      (el) => el.textContent.includes("honeycomb"),
-    );
-    card?.querySelector("[data-open]")?.click();
-  });
-  const openedIn = await page
-    .waitForFunction(
-      () => document.querySelector("#bookTitle").textContent === "honeycomb",
-      null,
-      { timeout: 12000 },
-    )
+  // The shelf paints after Home does, so the tap must wait for its card: a tap
+  // on a card that is not there yet proves nothing about the worker.
+  const cardReady = await waitUntil(
+    page,
+    () => {
+      const card = [...document.querySelectorAll("#homeGrid .home-book")].find(
+        (el) => el.textContent.includes("honeycomb"),
+      );
+      return (
+        !!card?.querySelector("[data-open]") &&
+        document.querySelector("#loading").hidden
+      );
+    },
+    { label: "the honeycomb card to appear on the shelf" },
+  )
+    .then(() => true)
+    .catch(() => false);
+  if (cardReady)
+    await page
+      .locator("#homeGrid .home-book", { hasText: "honeycomb" })
+      .first()
+      .locator("[data-open]")
+      .click();
+  // A wedged worker has to be retired and a fresh one started before the book
+  // can open, which is seconds of work on a loaded machine.
+  const openedIn = await waitUntil(
+    page,
+    () => document.querySelector("#bookTitle").textContent === "honeycomb",
+    { label: "honeycomb to open after a wedged worker" },
+  )
     .then(() => true)
     .catch(() => false);
   if (

@@ -31,3 +31,25 @@ export async function launch() {
     },
   });
 }
+/**
+ * Poll the page from Node until `fn` is true.
+ *
+ * Playwright's own `waitForFunction` installs its polling loop in the page, and
+ * in this sandbox it intermittently never runs one, so a wait on a predicate
+ * that is already true (even `() => true`) sits out its whole timeout. A Node
+ * loop of `page.evaluate` calls cannot stall that way; it costs one round trip
+ * every `step` ms and reports a real message when the deadline passes.
+ */
+export async function waitUntil(
+  page,
+  fn,
+  { timeout = 30000, step = 150, label = "condition" } = {},
+) {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    if (await page.evaluate(fn)) return true;
+    if (Date.now() >= deadline)
+      throw new Error(`Timed out after ${timeout} ms waiting for ${label}`);
+    await page.waitForTimeout(step);
+  }
+}

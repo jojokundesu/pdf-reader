@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { launch } from "./browser.mjs";
+import { launch, waitUntil } from "./browser.mjs";
 import { PDFDocument, rgb } from "pdf-lib";
 mkdirSync("test-results", { recursive: true });
 
@@ -498,12 +498,26 @@ try {
       { timeout: 30000 },
     );
   }
-  await p.waitForFunction(() => document.querySelector("#loading").hidden);
-  const downloadPromise = p.waitForEvent("download", { timeout: 30000 });
+  // A linked book opens in a few hundred ms; the veil is the only thing that
+  // has to come down before the export taps, and waiting for it from Node keeps
+  // a stalled in-page poller from failing an open that already succeeded.
+  await waitUntil(p, () => document.querySelector("#loading").hidden, {
+    label: "the veil to come down after a linked open",
+  });
+  // A rejected event wait is a crash, not a message, if it lands while the test
+  // is busy elsewhere: hold its outcome and report it where it is awaited.
+  const downloadPromise = p
+    .waitForEvent("download", { timeout: 60000 })
+    .then((download) => ({ ok: true, download }))
+    .catch((error) => ({ ok: false, error }));
   await p.evaluate(() => document.querySelector("#export").click());
-  await p.waitForFunction(() => document.querySelector("#exportPDF") !== null);
+  await waitUntil(p, () => document.querySelector("#exportPDF") !== null, {
+    label: "the export menu to open",
+  });
   await p.evaluate(() => document.querySelector("#exportPDF").click());
-  const download = await downloadPromise;
+  const handed = await downloadPromise;
+  if (!handed.ok) throw handed.error;
+  const download = handed.download;
   const exported = await PDFDocument.load(
     new Uint8Array(await readFile(await download.path())),
   );
@@ -1017,11 +1031,18 @@ try {
 
     // ─── the study summary keeps its pages the size of paper ─────────────
     await closeAll();
-    const studyDownload = p.waitForEvent("download", { timeout: 60000 });
+    const studyDownload = p
+      .waitForEvent("download", { timeout: 60000 })
+      .then((download) => ({ ok: true, download }))
+      .catch((error) => ({ ok: false, error }));
     await p.evaluate(() => document.querySelector("#export").click());
-    await p.waitForFunction(() => document.querySelector("#studyPDF") !== null);
+    await waitUntil(p, () => document.querySelector("#studyPDF") !== null, {
+      label: "the study summary menu to open",
+    });
     await p.evaluate(() => document.querySelector("#studyPDF").click());
-    const study = await studyDownload;
+    const handedStudy = await studyDownload;
+    if (!handedStudy.ok) throw handedStudy.error;
+    const study = handedStudy.download;
     const studyPdf = await PDFDocument.load(
       new Uint8Array(await readFile(await study.path())),
     );
