@@ -762,7 +762,85 @@ let linkedHash = "";
   }
 }
 
-// ─── 9. nothing threw along the way ────────────────────────────────────────
+// ─── 9. an Android cold start reaches the shelf ────────────────────────────
+// Capacitor's registerPlugin() returns a Proxy whose every property — `then`
+// included — is a native bridge call. `await` on anything that *returns* that
+// proxy probes `then`, the probe never settles, and init() waits for ever: the
+// reader is left on the blank 1 / 12 shell with no settings and no background.
+if (
+  await check("an Android cold start reaches the shelf", async () => {
+    const native = await browser.newContext({
+      viewport: { width: 393, height: 830 },
+      isMobile: true,
+      hasTouch: true,
+    });
+    await native.addInitScript(() => {
+      try {
+        localStorage.setItem("flipvault.tutorialSeen", "1");
+      } catch {
+        /* private mode */
+      }
+      // A WebView on Android: the bridge exists, so Capacitor reports the
+      // native platform and every plugin call goes through nativePromise.
+      window.androidBridge = {};
+      window.Capacitor = {
+        PluginHeaders: [
+          {
+            name: "App",
+            methods: ["addListener", "getLaunchUrl", "minimizeApp"].map(
+              (name) => ({ name, rtype: "promise" }),
+            ),
+          },
+        ],
+        nativePromise(plugin, method) {
+          if (method === "then") return new Promise(() => {});
+          if (method === "addListener")
+            return Promise.resolve({ callbackId: "t" });
+          return Promise.resolve({});
+        },
+      };
+    });
+    const phone = await native.newPage();
+    const nativeErrors = [];
+    phone.on("pageerror", (e) => nativeErrors.push(e.message));
+    await phone.goto(url);
+    // The shelf is the first screen; the reader shell never gets painted over it.
+    await phone.waitForFunction(
+      () => document.body.classList.contains("at-home"),
+      null,
+      { timeout: 25000 },
+    );
+    await phone.waitForFunction(
+      () => document.querySelector("#homeGrid")?.childElementCount > 0,
+      null,
+      { timeout: 25000 },
+    );
+    const looked = await phone.evaluate(() => {
+      const root = document.documentElement;
+      return {
+        stage: getComputedStyle(document.querySelector("#stage")).display,
+        homeArt: root.style.getPropertyValue("--home-art"),
+        readerArt: root.style.getPropertyValue("--reader-art"),
+        dim: root.style.getPropertyValue("--art-dim"),
+        home: root.dataset.homeArt,
+        reader: root.dataset.readerArt,
+        error: document.querySelector("#errorBar")?.textContent || "",
+      };
+    });
+    assert.equal(looked.stage, "none", "the blank reader shell is on screen");
+    assert.match(looked.homeArt, /url\(/, "no library background");
+    assert.match(looked.readerArt, /url\(/, "no reading-room background");
+    assert.equal(looked.home, "on");
+    assert.equal(looked.reader, "on");
+    assert.equal(looked.dim, "0.44", "the default room is not its bright self");
+    assert.deepEqual(nativeErrors, []);
+    // Best effort: a context whose page has gone away is already closed.
+    await native.close().catch(() => {});
+  })
+)
+  pass("an Android cold start reaches the shelf with its room and settings");
+
+// ─── 10. nothing threw along the way ───────────────────────────────────────
 if (
   await check("no uncaught errors anywhere in the stability run", () =>
     assert.deepEqual(errors, []),

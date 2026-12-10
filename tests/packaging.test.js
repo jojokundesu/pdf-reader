@@ -293,6 +293,29 @@ test("the HTML importer survives a captioned image", () => {
   assert.match(importers, /let clean = raw;/);
 });
 
+test("the App plugin is boxed, never awaited as a bare proxy", () => {
+  // Capacitor hands back a Proxy whose `then` is a native bridge call. Awaiting
+  // anything that returns it hangs init() for ever on Android: the promise
+  // machinery probes `then`, the probe never settles, and the shelf, the
+  // settings and the backgrounds are never reached.
+  assert.match(main, /return \{ app: App \};/);
+  assert.doesNotMatch(
+    main,
+    /resumeFromBackground\(\);\s*\}\)\.catch\(\(\) => \{\}\);\s*return App;/,
+  );
+  assert.match(
+    main,
+    /\(await listenForSharedDocuments\(\)\.catch\(\(\) => null\)\)\?\.app/,
+  );
+  // The native startup calls are bounded, so a slow bridge cannot stall a boot.
+  assert.match(main, /withTimeout\(installBackHandler\(\), 2000\)/);
+  assert.match(main, /withTimeout\(sharedApp\.getLaunchUrl\(\), 2000\)/);
+});
+
+test("the first paint is the shelf, not a blank reader", () => {
+  assert.match(read("index.html"), /<body class="at-home">/);
+});
+
 test("CI runs the stability suite and caches Gradle", () => {
   assert.match(workflow, /npm run test:stability/);
   assert.match(workflow, /gradle\/actions\/setup-gradle@v4/);

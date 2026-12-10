@@ -2,7 +2,40 @@
 
 A private, offline reading room for Android and the browser. PDF pages retain their source rendering; supported ebooks, text and comic archives are converted locally into page-based reading copies.
 
-> **1.9.0 is the build to install.** It is signed with the same key as every FlipVault Pro release, so it updates in place and keeps your library. The optional **FlipVault Preview** APK is a separate install with its own library and cannot update FlipVault Pro.
+> **1.9.1 is the build to install.** It is signed with the same key as every FlipVault Pro release, so it updates in place and keeps your library. The optional **FlipVault Preview** APK is a separate install with its own library and cannot update FlipVault Pro.
+
+## What is new in 1.9.1 — the steady-stage release
+
+Nothing new to learn, and nothing new to look at: 1.9.1 is the release where the reader stops getting in its own way.
+Every item below was reproduced against the shipped 1.9.0 build before it was changed.
+
+- **The Android app opens, every time.** 1.9.0 could hang on a cold start — the shelf never appeared and the reader sat on a
+  blank `1 / 12` shell with no backgrounds and no saved settings. The cause was a promise that never settled: Capacitor's plugin
+  object is a `Proxy` whose every property, `then` included, is a call into the native bridge, and awaiting it left `init()` waiting
+  for ever. The plugin is now passed around in a box (`{ app }`) and never awaited, the two native startup calls are capped at two
+  seconds, the settings load in one pass, and the shelf is the first thing the app paints — a saved library can no longer come back
+  at full brightness because it predates the dim setting.
+- **A page's pictures belong to that page.** Turning on a dark or sepia theme used to leave the last page's photograph painted over
+  the new one; the layer now carries a stamp (book, page, theme, crop) and is emptied the moment its page, its book or its theme
+  changes. The fold in the air keeps its pictures again when margin trimming is off, the rectangles are measured in page space
+  rather than in whatever transform the image happened to be drawn with, and a **scanned textbook page** — white paper, black type,
+  one tinted margin — is recognised as paper and stays dark instead of coming back as a bright block.
+- **A thousand pages is a thousand pages, not a thousand buttons.** The filmstrip is a bounded window of 160 thumbnails around the
+  page you are reading (all of them up to 200 pages, so small books are unchanged), re-centred when you jump, search or tap a
+  border, and the selection is moved instead of the whole strip being walked on every turn. The collapsed shutter tab shows the
+  page you are on, not the page you collapsed it on.
+- **A webtoon goes where you tell it.** Jumping to a page or a chapter in a vertical strip now scrolls to that page (it was a
+  `NaN` scroll before, which is to say no scroll at all), a turn no longer tears the strip down and rebuilds it, a theme change
+  repaints the strip in place, and a narrow column is rasterised at the width of the column instead of the height of a sheet of
+  paper, so strip pages are sharp instead of upscaled.
+- **Contents opens immediately on a huge book.** The tree — titles, groups, bold and italic — is drawn as soon as the drawer opens,
+  with page numbers filling in behind it: on screen for the rows you can see, in the background for a short book, and on demand
+  for the one you tap. The button in the top bar is now the same 38 px square as its neighbours, and the drawer takes the chosen
+  background like every other surface.
+- **One border tap, one page.** A clean tap on the outer strip used to flip twice — once for the sheet it lifted and once for the
+  border zone under the finger. A tap is now never a fold: the sheet springs back and the border turns exactly one page, without
+  waking the chrome or arming the double-tap zoom.
+- **The reference window keeps its pictures.** It no longer releases the page it is painting before the paint has finished.
 
 ## What is new in 1.9.0 — the long-page release
 

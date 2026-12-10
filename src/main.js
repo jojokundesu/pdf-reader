@@ -943,9 +943,48 @@ function resetReaderRuntime() {
   tocLoading += 1;
   updateTocButton();
   destroyScrollStack();
+  clearStageSurfaces();
+}
+
+/**
+ * Blank the paper and everything painted on it.
+ *
+ * A canvas keeps its last pixels: closing a book and opening another one used
+ * to show the old page — and the old page's preserved pictures — until the new
+ * raster landed, and the page under the veil showed the previous book.
+ */
+function clearStageSurfaces() {
+  for (const id of ["#pdfCanvas", "#leftPdf"]) {
+    const canvas = $(id);
+    if (canvas) releaseCanvas(canvas);
+  }
+  for (const id of ["#pdfPreserve", "#leftPreserve"]) {
+    resetPreserveLayer($(id));
+  }
   preserveQueue.clear();
+  preserveTargets.clear();
+  preservePainted.clear();
   clearTimeout(preserveTimer);
   preserveTimer = 0;
+  for (const id of [
+    "#textLayer",
+    "#leftTextLayer",
+    "#highlightLayer",
+    "#leftHighlightLayer",
+    "#searchLayer",
+    "#leftSearchLayer",
+    "#uiLayer",
+    "#leftUI",
+    "#edgeTabs",
+    "#filmstrip",
+  ]) {
+    const el = $(id);
+    if (el) el.replaceChildren();
+  }
+  const right = $("#rightPage");
+  if (right) delete right.dataset.page;
+  const left = $("#leftPage");
+  if (left) delete left.dataset.page;
 }
 
 /** Free every page bitmap, and the decoded page data behind it. */
@@ -1434,8 +1473,16 @@ async function getPageCanvas(n, scaleBoost = zoom) {
     // to be sharper by roughly 1/crop-height for the type to stay crisp.
     const cropNow = cropFor(n);
     const sharp = cropNow ? Math.min(2.4, 1 / Math.max(0.34, cropNow.h)) : 1;
+    // A page on the table is fitted by height; a strip is fitted by width.
+    // Fitting an 800 × 2400 panel to the stage's height rasterised it 180 px
+    // wide and then stretched it across a 393 px phone, which is why webtoons
+    // looked soft no matter the zoom.
+    const fitHeight = isScrollMode() ? 0 : size.h;
+    const stripWidth = isScrollMode() ? Math.min(scrollPageWidth(), 860) : 0;
     const scale = Math.min(
-      (target * size.h * sharp) / v.height,
+      stripWidth
+        ? (target * stripWidth * sharp) / v.width
+        : (target * fitHeight * sharp) / v.height,
       Math.sqrt(pixelBudget / (v.width * v.height)),
       4600 / Math.max(v.width, v.height),
     );
@@ -1677,11 +1724,13 @@ async function composite(n, { curl: forCurl = false } = {}) {
   ctx.filter = "none";
   drawTextHighlights(ctx, n, c.width, c.height, crop);
   drawClips(ctx, n, c.width, c.height, crop);
-  // Trimmed margins take the pictures with them, so the sheet in the air shows
-  // exactly the crop the reader is looking at.
-  if (crop) {
+  // The sheet in the air is a picture of the page on the table, pictures and
+  // all: a fold that dropped them snapped from a themed page to a bright white
+  // one the moment it started and back again when it landed. Trimmed margins
+  // take the pictures with them, so the same crop applies.
+  if (filter !== "none") {
     for (const rect of await preservedRects(n, e)) {
-      const r = cropRect(rect, crop);
+      const r = crop ? cropRect(rect, crop) : rect;
       if (r.x > 1 || r.y > 1 || r.x + r.w < 0 || r.y + r.h < 0) continue;
       ctx.drawImage(
         e.canvas,
@@ -1695,6 +1744,7 @@ async function composite(n, { curl: forCurl = false } = {}) {
         r.h * c.height,
       );
     }
+    ctx.filter = "none";
   }
   const previous = composites.get(key);
   if (previous) releaseCanvas(previous.canvas);
@@ -2549,10 +2599,8 @@ async function paintPages(token) {
   $("#progressPercent").textContent =
     Math.round((page / pdf.numPages) * 100) + "%";
   $("#layout span").textContent = layoutLabel();
-  $$(".thumb").forEach((el) =>
-    el.classList.toggle("selected", +el.dataset.page === page),
-  );
-  centerFilmOnPage();
+  syncFilmSelection();
+  updateShutterLabel();
   cache.forEach((v, n) => {
     if (Math.abs(n - page) > PAGE_CACHE_WINDOW) {
       // `canvas.width = 1` frees the pixels but leaves the decoded page data
@@ -2901,10 +2949,7 @@ function setFilmstripCollapsed(collapsed, { persist = true } = {}) {
       "aria-label",
       filmstripCollapsed ? "Show page thumbnails" : "Hide page thumbnails",
     );
-    const label = shutter.querySelector(".film-shutter-label");
-    if (label)
-      label.textContent =
-        filmstripCollapsed && pdf ? `${page} / ${pdf.numPages}` : "";
+    updateShutterLabel();
   }
   if (persist)
     store
@@ -2923,6 +2968,9 @@ async function setTrimMargins(on) {
   if (pdf) {
     clearPageCache();
     dropComposites();
+    // The strip's slots hold rasters of the untrimmed page at the untrimmed
+    // scale, so they have to be built again rather than repainted.
+    if (isScrollMode()) destroyScrollStack();
     await render().catch(() => {});
   }
 }
@@ -2969,16 +3017,48 @@ function refitAfterShutter() {
     render().catch(fail);
   }, 120);
 }
+/**
+ * How many thumbnails the strip builds at once.
+ *
+ * One button per page is fine for a book; on an 8,000-page one it was 40,000
+ * DOM nodes built synchronously in the middle of opening the book, which is the
+ * three-second freeze the reader saw. Above this many pages the strip becomes a
+ * window that follows the reader.
+ */
+const FILM_WINDOW = 160;
+const FILM_WINDOW_MAX_BOOK = 200;
+let filmWindow = { start: 1, end: 0 };
+
+/** The pages the strip should hold, centred on `center`. */
+function filmRange(center = page) {
+  const total = pdf?.numPages || 0;
+  if (!total) return { start: 1, end: 0 };
+  if (total <= FILM_WINDOW_MAX_BOOK) return { start: 1, end: total };
+  const half = Math.floor(FILM_WINDOW / 2);
+  const start = Math.max(1, Math.min(center - half, total - FILM_WINDOW + 1));
+  return { start, end: Math.min(total, start + FILM_WINDOW - 1) };
+}
+function thumbMarkup(n) {
+  return `<button class="thumb ${n === page ? "selected" : ""}" data-page="${n}" aria-label="Page ${n}"><div class="thumb-paper"><img alt="" loading="lazy"><span class="thumb-mark"></span></div><span class="thumb-number">${String(n).padStart(2, "0")}</span></button>`;
+}
+/** A thumbnail already in the cache goes straight back onto a rebuilt strip. */
+function restoreThumb(n) {
+  const url = thumbs.get(n);
+  if (!url) return;
+  const img = $(`#filmstrip .thumb[data-page="${n}"] img`);
+  if (img) img.src = url;
+}
 function buildFilm() {
   if (!pdf) return;
   // A shut shutter stays shut across books and restarts.
   setFilmstripCollapsed(filmstripCollapsed, { persist: false });
   filmObserver?.disconnect();
-  $("#filmstrip").innerHTML = Array.from(
-    { length: pdf.numPages },
-    (_, i) =>
-      `<button class="thumb ${i + 1 === page ? "selected" : ""}" data-page="${i + 1}" aria-label="Page ${i + 1}"><div class="thumb-paper"><img alt="" loading="lazy"><span class="thumb-mark"></span></div><span class="thumb-number">${String(i + 1).padStart(2, "0")}</span></button>`,
-  ).join("");
+  const { start, end } = filmRange(page);
+  filmWindow = { start, end };
+  const html = [];
+  for (let n = start; n <= end; n += 1) html.push(thumbMarkup(n));
+  const strip = $("#filmstrip");
+  strip.innerHTML = html.join("");
   filmObserver = new IntersectionObserver(
     (entries) => {
       for (const e of entries)
@@ -2987,27 +3067,71 @@ function buildFilm() {
           filmObserver.unobserve(e.target);
         }
     },
-    { root: $("#filmstrip"), rootMargin: "100px" },
+    { root: strip, rootMargin: "100px" },
   );
-  $$(".thumb").forEach((el) => {
+  for (const el of strip.querySelectorAll(".thumb")) {
     filmObserver.observe(el);
-    el.onclick = () => go(+el.dataset.page);
-  });
+    restoreThumb(+el.dataset.page);
+  }
   updateFilmMarkers();
   centerFilmOnPage();
 }
+/**
+ * Mark exactly the page being read, extending the window first if the reader
+ * has left it.
+ *
+ * Doing this with `$$(".thumb").forEach` on every turn is what made an
+ * 8,000-page book stutter: the strip holds at most FILM_WINDOW buttons now, and
+ * only the previous and the current one are touched.
+ */
+function syncFilmSelection() {
+  if (!pdf) return;
+  const strip = $("#filmstrip");
+  if (!strip) return;
+  if (page < filmWindow.start || page > filmWindow.end) {
+    buildFilm();
+    return;
+  }
+  const prev = strip.querySelector(".thumb.selected");
+  if (prev && +prev.dataset.page !== page) prev.classList.remove("selected");
+  const next = strip.querySelector(`.thumb[data-page="${page}"]`);
+  if (!next) {
+    buildFilm();
+    return;
+  }
+  if (!next.classList.contains("selected")) next.classList.add("selected");
+  centerFilmOnPage();
+}
+/** The collapsed shutter's tab says where the reader is. */
+function updateShutterLabel() {
+  const label = $("#filmShutter .film-shutter-label");
+  if (!label) return;
+  label.textContent =
+    filmstripCollapsed && pdf ? `${page} / ${pdf.numPages}` : "";
+}
 function updateFilmMarkers() {
-  $$(".thumb").forEach((el) => {
+  const strip = $("#filmstrip");
+  if (!strip) return;
+  for (const el of strip.querySelectorAll(".thumb")) {
     const n = +el.dataset.page;
-    el.querySelector(".thumb-mark").textContent = state.paperclips.some(
-      (c) => c.page === n,
-    )
+    const mark = el.querySelector(".thumb-mark");
+    if (!mark) continue;
+    mark.textContent = state.paperclips.some((c) => c.page === n)
       ? "●"
       : state.textHighlights?.[n]?.length
         ? "✦"
         : "";
-  });
+  }
 }
+// One listener for every thumbnail the strip will ever build: the old code
+// closed a `go(n)` over each button, which on a long book meant thousands of
+// handlers and a frame of work per rebuild.
+$("#filmstrip").addEventListener("click", (event) => {
+  const thumb = event.target.closest?.(".thumb[data-page]");
+  if (!thumb) return;
+  const n = Number(thumb.dataset.page);
+  if (Number.isFinite(n) && n > 0) go(n).catch(fail);
+});
 const pageAudio = new PageTurnAudio({
   url: pageTurnSoundUrl,
   onError: () => {
@@ -3336,6 +3460,7 @@ async function showHome() {
   book = null;
   state = null;
   ready = false;
+  clearStageSurfaces();
   setRailActive("library");
   document.body.classList.add("at-home");
   document.body.classList.remove("focus-mode", "focus-filmstrip");
@@ -4414,13 +4539,22 @@ async function showReference(n) {
   c.getContext("2d").drawImage(entry.canvas, 0, 0);
   // The reference panel is a second reader: the page under it is themed, so
   // the pictures on it must keep their colours here too (1.2).
-  paintPreserveLayer($("#referencePreserve"), referencePage, entry, null).catch(
-    () => {},
-  );
   fitReferenceCanvas();
   // A reference page is usually far from the page being read, so the cache
-  // never kept it: hand its bitmap and its decoded page straight back.
-  if (!cache.has(referencePage)) releaseEntry(entry);
+  // never kept it: hand its bitmap and its decoded page straight back — but
+  // only once the picture layer has finished reading it, or the release zeroes
+  // the canvas the layer is about to copy from.
+  const releaseWhenDone = () => {
+    if (!cache.has(referencePage)) releaseEntry(entry);
+  };
+  if (preserveImages && theme !== "original") {
+    paintPreserveLayer($("#referencePreserve"), referencePage, entry, null)
+      .catch(() => {})
+      .finally(releaseWhenDone);
+  } else {
+    $("#referencePreserve").hidden = true;
+    releaseWhenDone();
+  }
   $("#refPrev").onclick = () => showReference(referencePage - 1);
   $("#refNext").onclick = () => showReference(referencePage + 1);
   $("#refInput").onchange = (e) => showReference(+e.target.value);
@@ -5022,6 +5156,9 @@ surface.addEventListener(
       anchorY: Math.max(0, Math.min(1, y)),
       latest: pointerSnapshot(e),
       leftPage: onLeft ? +$("#leftPage").dataset.page : null,
+      // When this press began: the border zone compares it against the turn it
+      // made, so a tap and the sheet it lifts can never turn the same page.
+      startedAt: Date.now(),
     };
     if (zoom > 1) {
       gesture.pan = true;
@@ -5133,12 +5270,18 @@ async function pointerEnd(e, cancel = false) {
       distance = Math.hypot(e.clientX - g.startX, e.clientY - g.startY),
       vx = flick * (g.reverse ? -1 : 1),
       progress = turnProgress(curl.w, curl.p.x, g.reverse);
-    // A tap on the paper's own outer edge is not a page turn any more: the
-    // border strips (1.3) own taps, and a tap that is not in one springs the
-    // sheet back. Dragging still curls from anywhere, exactly as before.
-    if (distance < 7 && cancel === false && !edgeTapDirection(e.clientX)) {
+    // A tap is never a fold. The sheet lifts, the finger leaves without
+    // travelling, and the paper springs back — for a border tap that is the
+    // whole point: the border zone has already turned the page on this same
+    // pointerup, and `completeTurn()` used to count `distance < 7` as a turn,
+    // so one tap on the outer 4.5 % of the page flipped two pages. Dragging
+    // still curls from anywhere, exactly as before.
+    if (distance < 7 && cancel === false) {
+      const border = edgeTapTurn && edgeTapDirection(e.clientX) !== 0;
       curl.release(false, () => {}, { velocity: 0 });
-      lastTap = Date.now();
+      // A border tap must never arm the double-tap zoom either: two quick taps
+      // on the border are two pages, not a zoom.
+      lastTap = border ? 0 : Date.now();
       return;
     }
     // The finger moved in CSS pixels; the sheet lives in its own raster pixels,
@@ -5190,15 +5333,16 @@ async function pointerEnd(e, cancel = false) {
   // A tap that lands in a border strip belongs to the edge zone (1.3). It has
   // already been turned there, and it must never arm the double-tap zoom, or a
   // run of rapid page taps would zoom the page instead of the book.
-  if (!g.pan && !g.pinch && edgeTapDirection(e.clientX)) lastTap = 0;
+  const border = edgeTapTurn && edgeTapDirection(e.clientX) !== 0;
+  // A zoomed page pans instead of turning, but a *tap* on it still zooms back
+  // out; only a two-finger gesture and a border tap are excluded.
+  const tap =
+    !g.pinch &&
+    !border &&
+    Math.hypot(e.clientX - g.startX, e.clientY - g.startY) < 8;
   const now = Date.now();
-  if (
-    now - lastTap < 300 &&
-    Math.hypot(e.clientX - g.startX, e.clientY - g.startY) < 8
-  )
-    setZoom(zoom === 1 ? 2 : 1);
-  lastTap =
-    Math.hypot(e.clientX - g.startX, e.clientY - g.startY) < 8 ? now : 0;
+  if (tap && now - lastTap < 300) setZoom(zoom === 1 ? 2 : 1);
+  lastTap = tap ? now : 0;
 }
 surface.addEventListener(
   "pointerup",
@@ -5795,7 +5939,12 @@ async function listenForSharedDocuments() {
     rotateArtwork();
     resumeFromBackground();
   }).catch(() => {});
-  return App;
+  // Never the bare plugin: `App` is Capacitor's Proxy, and awaiting anything
+  // that *returns* it makes the promise machinery probe `App.then`. The proxy
+  // answers that probe with a bridge call to a native method that does not
+  // exist, so neither resolve nor reject ever runs and `init()` waits for ever
+  // on Android. A plain object cannot be mistaken for a thenable.
+  return { app: App };
 }
 
 async function init() {
@@ -5803,29 +5952,52 @@ async function init() {
   // Registered before anything can be opened: a back press or a file shared
   // from another app during the first launch used to arrive before these
   // listeners existed, and did nothing at all.
-  await installBackHandler();
+  // A native bridge call that never answers must not cost the reader the app:
+  // the back listener and the launch URL are conveniences, not prerequisites.
+  await withTimeout(installBackHandler(), 2000);
   // Only the listeners here: a cold "Open with" launch used to be handled at
   // this point, opened the shared book against uninitialised settings, and was
   // then torn down by the showHome()/resume that follows. The launch URL is
   // read once everything is ready, and a book it opened wins over the shelf.
-  const sharedApp = await listenForSharedDocuments().catch(() => null);
-  muted = !!(await store.get("settings", "pageSoundMuted"));
-  filmstripCollapsed = !!(await store.get("settings", "filmstripCollapsed"));
-  trimMargins = !!(await store.get("settings", "trimMargins"));
+  const sharedApp =
+    (await listenForSharedDocuments().catch(() => null))?.app || null;
+  // Independent settings in one batch: on a phone every read is a round trip
+  // into IndexedDB, and eight of them in a row were a visible part of the cold
+  // start before the shelf could paint.
+  // `undefined` means the reader has never chosen; a stored `null` means they
+  // chose "No background" and must not be handed the built-in room again.
+  const [
+    savedMuted,
+    savedFilmstrip,
+    savedTrim,
+    savedBackground,
+    savedLibrary,
+    savedEdgeTap,
+    savedPreserve,
+    savedNativeVault,
+  ] = await Promise.all([
+    store.get("settings", "pageSoundMuted"),
+    store.get("settings", "filmstripCollapsed"),
+    store.get("settings", "trimMargins"),
+    store.get("settings", "readerBackground"),
+    store.get("settings", "backgroundLibrary"),
+    store.get("settings", "edgeTapTurn"),
+    store.get("settings", "preserveImages"),
+    store.get("settings", "nativeAutoBackup"),
+  ]);
+  muted = !!savedMuted;
+  filmstripCollapsed = !!savedFilmstrip;
+  trimMargins = !!savedTrim;
   document.body.classList.toggle("trim-margins", trimMargins);
   pageAudio.setMuted(muted);
   pageAudio.setBackgrounded(document.hidden);
   updateSoundButton();
-  const savedBackground = await store.get("settings", "readerBackground");
   background = ["black", "charcoal", "forest", "parchment"].includes(
     savedBackground,
   )
     ? savedBackground
     : "black";
   applyBackground();
-  // `undefined` means the reader has never chosen; a stored `null` means they
-  // chose "No background" and must not be handed the built-in room again.
-  const savedLibrary = await store.get("settings", "backgroundLibrary");
   // A library written before the built-in rooms existed has no `userCustomized`
   // mark and no choice in it: it is a default that was saved, not a preference,
   // and the reader who never touched it gets the candlelit stacks and the oak
@@ -5844,20 +6016,22 @@ async function init() {
           ...(legacyDefault ? savedLibrary : {}),
           home: "builtin-candles",
           reader: "builtin-desk-oak",
-          dim: savedLibrary?.dim ?? 0.44,
+          // A record that never chose anything may still carry a dim from an
+          // older default (0.62 was the candlelit room once): the upgraded room
+          // is meant to be bright and rich, so the default's own dim wins.
+          dim: legacyDefault
+            ? DEFAULT_LIBRARY.dim
+            : (savedLibrary?.dim ?? DEFAULT_LIBRARY.dim),
         }
       : { ...EMPTY_LIBRARY, ...savedLibrary };
   applyArtwork();
-  // Only an explicit "off" turns preservation off: the reader who has never
-  // touched the switch gets the behaviour the switch promises.
-  const savedEdgeTap = await store.get("settings", "edgeTapTurn");
+  // Only an explicit "off" turns either convenience off: the reader who has
+  // never touched the switch gets the behaviour the switch promises.
   edgeTapTurn = savedEdgeTap !== false;
-  const savedPreserve = await store.get("settings", "preserveImages");
   preserveImages = savedPreserve !== false;
   document.body.classList.toggle("preserve-images", preserveImages);
   navigator.storage?.persist?.().catch(() => {});
-  nativeVaultEnabled =
-    store.isNative() && !!(await store.get("settings", "nativeAutoBackup"));
+  nativeVaultEnabled = store.isNative() && !!savedNativeVault;
 
   // A cold start lands in the library. A WebView that Android reloaded while
   // the reader was open (a brief minimise, a memory trim) resumes that book
@@ -5869,12 +6043,9 @@ async function init() {
   // the book opens once, on a reader that is fully awake.
   let launchedBook = false;
   if (sharedApp) {
-    try {
-      const launch = await sharedApp.getLaunchUrl();
-      if (launch?.url) launchedBook = await openWithUrl(launch.url);
-    } catch {
-      /* no launch URL */
-    }
+    const launch = await withTimeout(sharedApp.getLaunchUrl(), 2000);
+    if (launch.ok && launch.value?.url)
+      launchedBook = await openWithUrl(launch.value.url).catch(() => false);
   }
   const resumeHash = launchedBook ? null : rememberReaderHash();
   if (!launchedBook) document.body.classList.add("at-home");
@@ -6013,6 +6184,10 @@ async function buildScrollStack() {
   for (const slot of scrollSlots.values()) scrollObserver.observe(slot.el);
   stack.addEventListener("scroll", onScrollStackScroll, { passive: true });
   cropBoxes.clear();
+  // Without this every render compared `scrollDoc` with the document, found
+  // them different, and tore the whole strip down and rebuilt it — once per
+  // turn, on a book whose strip is hundreds of slots.
+  scrollDoc = pdf;
 }
 function destroyScrollStack() {
   const stack = scrollStackEl();
@@ -6138,10 +6313,13 @@ function scrollToSlot(n, animate = false) {
   const stack = scrollStackEl();
   const slot = scrollSlots.get(n);
   if (!stack || !slot) return;
+  // The slot is a record (`{ el, canvas, … }`), so its position lives on `el`.
+  // Reading `slot.offsetTop` gave undefined, and `scrollTo({ top: NaN })` is a
+  // no-op: jumping to a page in the strip never went anywhere.
   // The stack is the slots' offset parent, so their offsetTop is already the
   // scroll position they belong at.
   stack.scrollTo({
-    top: Math.max(0, slot.offsetTop),
+    top: Math.max(0, slot.el?.offsetTop || 0),
     behavior: animate ? "smooth" : "auto",
   });
 }
@@ -6185,10 +6363,8 @@ function syncScrollChrome() {
   $("#progressPercent").textContent =
     `${Math.round((page / pdf.numPages) * 100)}%`;
   $("#layout span").textContent = layoutLabel();
-  $$(".thumb").forEach((el) =>
-    el.classList.toggle("selected", +el.dataset.page === page),
-  );
-  centerFilmOnPage();
+  syncFilmSelection();
+  updateShutterLabel();
   for (const slot of scrollSlots.values())
     if (slot.canvas) slot.canvas.style.filter = themeFilter();
 }
@@ -6328,14 +6504,18 @@ async function pageImageRects(n, entry) {
   const stack = [];
   const rects = [];
   const capture = () => {
+    // The page's own viewport transform carries the CropBox origin and the
+    // rotation; without it a cropped or rotated page put the pictures a few
+    // percent off the marks they belong to.
+    const total = multiplyMatrix(view.transform, ctm);
     const corners = [
       [0, 0],
       [1, 0],
       [0, 1],
       [1, 1],
     ].map(([x, y]) => [
-      ctm[0] * x + ctm[2] * y + ctm[4],
-      ctm[1] * x + ctm[3] * y + ctm[5],
+      (total[0] * x + total[2] * y + total[4]) / width,
+      (total[1] * x + total[3] * y + total[5]) / height,
     ]);
     const xs = corners.map((p) => p[0]),
       ys = corners.map((p) => p[1]);
@@ -6343,23 +6523,22 @@ async function pageImageRects(n, entry) {
       x1 = Math.max(...xs),
       y0 = Math.min(...ys),
       y1 = Math.max(...ys);
-    // PDF user space has y pointing up; the page raster has it pointing down.
-    let rect = {
-      x: x0 / width,
-      y: 1 - y1 / height,
-      w: (x1 - x0) / width,
-      h: (y1 - y0) / height,
-    };
+    // Both axes are already in raster space (view.transform flips y for us).
     // A 4x4 spacer or a hairline rule is not a picture: leaving them out keeps
     // the layer cheap and stops it from re-painting the page's own type.
-    if (rect.w * width < IMAGE_MIN_PX || rect.h * height < IMAGE_MIN_PX) return;
-    rect = {
-      x: Math.max(0, Math.min(1, rect.x)),
-      y: Math.max(0, Math.min(1, rect.y)),
-      w: Math.max(0, Math.min(1, rect.w)),
-      h: Math.max(0, Math.min(1, rect.h)),
-    };
-    if (rect.w <= 0 || rect.h <= 0) return;
+    // The corners are fractions of the page here, so the pixel floor is the
+    // fraction times the page.
+    if (Math.min(x1 - x0, 1) * width < IMAGE_MIN_PX) return;
+    if (Math.min(y1 - y0, 1) * height < IMAGE_MIN_PX) return;
+    // Clamp the *corners* to the page before measuring the box: clamping x and
+    // w one at a time turned a picture hanging off the left edge into a box of
+    // the right width in the wrong place.
+    const cx0 = Math.max(0, Math.min(1, x0)),
+      cx1 = Math.max(0, Math.min(1, x1)),
+      cy0 = Math.max(0, Math.min(1, y0)),
+      cy1 = Math.max(0, Math.min(1, y1));
+    const rect = { x: cx0, y: cy0, w: cx1 - cx0, h: cy1 - cy0 };
+    if (rect.w <= 0.0005 || rect.h <= 0.0005) return;
     if (rects.some((r) => sameRect(r, rect))) return;
     rects.push(rect);
   };
@@ -6371,18 +6550,17 @@ async function pageImageRects(n, entry) {
     else if (fn === OPS.transform) ctm = multiplyMatrix(ctm, args);
     else if (fn === OPS.paintImageXObject || fn === OPS.paintInlineImageXObject)
       capture();
-    else if (fn === OPS.paintJpegXObject || fn === OPS.paintImageMaskXObject)
-      capture();
-    else if (
-      fn === OPS.paintImageXObjectRepeat ||
-      fn === OPS.paintImageMaskXObjectRepeat
-    ) {
+    else if (fn === OPS.paintJpegXObject) capture();
+    else if (fn === OPS.paintImageXObjectRepeat) {
       const count = Array.isArray(args?.[3]) ? args[3].length : 1;
       for (let k = 0; k < Math.min(count, 64); k += 1) capture();
     } else if (fn === OPS.paintFormXObjectBegin) {
       stack.push(ctm);
       if (Array.isArray(args?.[0])) ctm = multiplyMatrix(ctm, args[0]);
     } else if (fn === OPS.paintFormXObjectEnd) ctm = stack.pop() || ctm;
+    // A stencil mask (paintImageMaskXObject / …Repeat) is how PDF.js draws a
+    // one-bit glyph or a filled rule: treating those as pictures repainted
+    // whole headings and callout boxes in the page's own white on a dark theme.
   }
   imageRects.set(n, { page: entry.pdfPage, rects });
   return rects;
@@ -6395,22 +6573,22 @@ function sameRect(a, b) {
     Math.abs(a.h - b.h) < 0.002
   );
 }
-/** How much of a region actually carries colour. A photograph of a red door is
- * colourful; a scanned page of type is three greys. */
-function colourRatio(canvas, rect) {
-  if (!canvas?.width || !canvas?.height) return 0;
-  const w = 20,
-    h = Math.max(
-      4,
-      Math.round(
-        (20 * (rect.h * canvas.height)) / Math.max(1, rect.w * canvas.width),
-      ),
-    );
+/**
+ * What is inside an image region: colour, and paper.
+ *
+ * A photograph of a red door is colourful; a scanned page of type is white
+ * paper with three greys on it. Reading both fractions from one 24 × 24 sample
+ * is what lets a dark theme keep the photograph and stay dark behind the page.
+ */
+function analyzeImageRegion(canvas, rect) {
+  const none = { colourRatio: 0, paperRatio: 1 };
+  if (!canvas?.width || !canvas?.height) return none;
+  const N = 24;
   const probe = document.createElement("canvas");
-  probe.width = w;
-  probe.height = h;
+  probe.width = N;
+  probe.height = N;
   const ctx = probe.getContext("2d", { willReadFrequently: true });
-  if (!ctx) return 0;
+  if (!ctx) return none;
   try {
     ctx.drawImage(
       canvas,
@@ -6420,58 +6598,98 @@ function colourRatio(canvas, rect) {
       Math.max(1, Math.round(rect.h * canvas.height)),
       0,
       0,
-      w,
-      h,
+      N,
+      N,
     );
-    const data = ctx.getImageData(0, 0, w, h).data;
+    const data = ctx.getImageData(0, 0, N, N).data;
     let colourful = 0,
+      paper = 0,
       total = 0;
     for (let i = 0; i < data.length; i += 4) {
       total += 1;
       const r = data[i],
         g = data[i + 1],
         b = data[i + 2];
-      if (Math.max(r, g, b) - Math.min(r, g, b) > 28) colourful += 1;
+      const spread = Math.max(r, g, b) - Math.min(r, g, b);
+      if (spread > 28) colourful += 1;
+      if (spread < 28 && Math.min(r, g, b) > 215) paper += 1;
     }
-    return total ? colourful / total : 0;
+    if (!total) return none;
+    return { colourRatio: colourful / total, paperRatio: paper / total };
   } catch {
-    return 0;
+    return none;
   } finally {
     releaseCanvas(probe);
   }
 }
 function stripBook() {
-  const kind = String(book?.kind || book?.format || "").toLowerCase();
+  // `importPDF()` files the format as `sourceFormat`; reading `kind`/`format`
+  // meant a comic archive was never recognised and its full-page art was
+  // dropped from the preserve layer.
+  const kind = String(
+    book?.sourceFormat || book?.kind || book?.format || "",
+  ).toLowerCase();
   return kind === "cbz" || kind === "cbr";
 }
-/** The rectangles on this page that must keep their own colours. */
+/**
+ * The rectangles on this page that must keep their own colours.
+ *
+ * A white-paper textbook page is mostly paper with black type and a coloured
+ * border: preserving it turned a whole scanned page blinding white in dark
+ * mode. The size of the region and how much of it is paper decide: a large
+ * raster has to be real artwork, a medium one has to be more than a text
+ * callout, and a small figure only has to be something.
+ */
 async function preservedRects(n, entry) {
   if (!preserveImages || theme === "original") return [];
   const rects = await pageImageRects(n, entry);
   if (!rects.length) return [];
+  const comic = stripBook();
   const kept = [];
   for (const rect of rects) {
-    // Anything smaller than the page is a picture by construction.
-    if (rect.w * rect.h < 0.85) {
-      kept.push(rect);
+    const area = rect.w * rect.h;
+    const { colourRatio, paperRatio } = analyzeImageRegion(entry.canvas, rect);
+    if (area >= 0.4) {
+      // A full-bleed cover, a photograph, a comic panel — or a scan of paper.
+      if (comic || (paperRatio < 0.55 && colourRatio >= 0.15)) kept.push(rect);
       continue;
     }
-    if (stripBook() || colourRatio(entry.canvas, rect) >= 0.1) kept.push(rect);
+    if (area >= 0.12) {
+      // A white box with a few words in it is a callout, not a picture.
+      if (!(paperRatio >= 0.7 && colourRatio < 0.15)) kept.push(rect);
+      continue;
+    }
+    // A discrete figure: a drawing on white paper counts, a blank spacer does
+    // not.
+    if (paperRatio < 0.92) kept.push(rect);
   }
   return kept;
 }
 /** Draw the preserved pictures of a page, unfiltered, over its paper. */
-async function paintPreserveLayer(canvas, n, entry, crop) {
+async function paintPreserveLayer(canvas, n, entry, crop, stamp = null) {
   if (!canvas) return;
+  const id = preserveId(canvas);
+  const wanted = stamp || preserveStamp(n, entry, crop);
+  const activeDoc = pdf;
   const rects = await preservedRects(n, entry);
+  // Reading an operator list is a worker round trip. The reader can leave the
+  // book, turn the page or change the theme while it runs, and drawing then
+  // pastes the old page over the new one.
+  if (pdf !== activeDoc || wanted.doc !== activeDoc) return;
+  if (preserveTargets.has(id) && !sameStamp(preserveTargets.get(id), wanted))
+    return;
+  const ownPage = preservePageOf(canvas);
+  if (ownPage !== null && ownPage !== n) return;
   if (!rects.length) {
     if (canvas.width !== 1 || canvas.height !== 1) {
       canvas.width = 1;
       canvas.height = 1;
     }
     canvas.hidden = true;
+    preservePainted.delete(id);
     return;
   }
+  if (!entry?.canvas?.width) return;
   canvas.hidden = false;
   const full = entry.canvas;
   const sx = crop ? crop.x : 0,
@@ -6505,6 +6723,7 @@ async function paintPreserveLayer(canvas, n, entry, crop) {
       dh,
     );
   }
+  preservePainted.set(id, wanted);
 }
 /**
  * Preserving pictures asks the worker for a page's whole operator list, and the
@@ -6514,13 +6733,68 @@ async function paintPreserveLayer(canvas, n, entry, crop) {
  */
 const preserveQueue = new Map();
 let preserveTimer = 0;
+// What each layer is *meant* to show, and what it actually shows. They differ
+// only while a job is queued or in the air; comparing them is how a late
+// operator list is stopped from painting the page before this one.
+const preserveTargets = new Map();
+const preservePainted = new Map();
+const preserveId = (canvas) => canvas.id || "preserve";
+function preserveStamp(n, entry, crop) {
+  return {
+    doc: pdf,
+    n,
+    theme,
+    source: entry?.canvas || null,
+    crop: crop ? [crop.x, crop.y, crop.w, crop.h] : null,
+  };
+}
+function sameStamp(a, b) {
+  if (!a || !b) return false;
+  if (a.doc !== b.doc || a.n !== b.n || a.theme !== b.theme) return false;
+  if (a.source !== b.source) return false;
+  if (!a.crop !== !b.crop) return false;
+  if (!a.crop) return true;
+  return a.crop.every((v, i) => Math.abs(v - b.crop[i]) < 1e-6);
+}
+/** Blank a preserve canvas and forget what it was showing. */
+function resetPreserveLayer(canvas) {
+  if (!canvas) return;
+  const id = preserveId(canvas);
+  preserveTargets.delete(id);
+  preservePainted.delete(id);
+  preserveQueue.delete(id);
+  canvas.hidden = true;
+  releaseCanvas(canvas);
+}
+/** Which page this layer is a child of, when it is a page's own layer. */
+function preservePageOf(canvas) {
+  const pageEl = canvas.closest?.(".page");
+  if (!pageEl) return null;
+  const n = Number(pageEl.dataset.page);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
 function schedulePreserveLayer(canvas, n, entry, crop) {
   if (!canvas) return;
+  const id = preserveId(canvas);
   if (!preserveImages || theme === "original") {
-    canvas.hidden = true;
+    resetPreserveLayer(canvas);
     return;
   }
-  preserveQueue.set(n, { canvas, entry, crop });
+  const stamp = preserveStamp(n, entry, crop);
+  preserveTargets.set(id, stamp);
+  if (sameStamp(preservePainted.get(id), stamp)) {
+    // Already exactly this page in this theme: nothing to read, nothing to
+    // flicker.
+    preserveQueue.delete(id);
+    return;
+  }
+  // The layer is about to be replaced. Clear it *now*: waiting for the operator
+  // list left the previous page's pictures pasted over this one for as long as
+  // the worker took.
+  canvas.hidden = true;
+  releaseCanvas(canvas);
+  preservePainted.delete(id);
+  preserveQueue.set(id, { canvas, n, entry, crop, stamp });
   clearTimeout(preserveTimer);
   preserveTimer = setTimeout(flushPreserveLayer, 240);
 }
@@ -6529,6 +6803,20 @@ function schedulePreserveLayer(canvas, n, entry, crop) {
  * needs a CSS filter. */
 function refreshPreserve() {
   if (!pdf || !state) return;
+  // A strip has its own rasters, each a child of its own slot. The theme is a
+  // filter on those, so a theme change has to repaint them in place — the page
+  // canvases behind the strip are not what the reader is looking at.
+  if (isScrollMode()) {
+    for (const slot of scrollSlots.values()) {
+      const n = Number(slot.el?.dataset.page);
+      if (slot.canvas) slot.canvas.style.filter = themeFilter();
+      if (slot.preserve && slot.entry && n > 0)
+        paintPreserveLayer(slot.preserve, n, slot.entry, cropFor(n)).catch(
+          () => {},
+        );
+    }
+    return;
+  }
   const entry = cache.get(page);
   if (entry)
     schedulePreserveLayer($("#pdfPreserve"), page, entry, cropFor(page));
@@ -6547,11 +6835,15 @@ async function flushPreserveLayer() {
     preserveTimer = setTimeout(flushPreserveLayer, 260);
     return;
   }
-  for (const [n, queued] of [...preserveQueue]) {
-    preserveQueue.delete(n);
-    await paintPreserveLayer(queued.canvas, n, queued.entry, queued.crop).catch(
-      () => {},
-    );
+  for (const [id, queued] of [...preserveQueue]) {
+    preserveQueue.delete(id);
+    await paintPreserveLayer(
+      queued.canvas,
+      queued.n,
+      queued.entry,
+      queued.crop,
+      queued.stamp,
+    ).catch(() => {});
     // One page per pass: the next one only runs if the reader has stopped
     // moving, so a fast flip never builds a queue of operator lists.
     if (preserveQueue.size) {
@@ -6587,69 +6879,161 @@ async function loadOutline() {
   const doc = pdf;
   let outline = null;
   try {
-    const got = await withTimeout(doc.getOutline(), PAGE_TIMEOUT);
+    // An outline is a small object even in a huge book; the four-second page
+    // timeout is for rasters, and on a linked 8,000-page book it expired before
+    // the map could even be read.
+    const got = await withTimeout(doc.getOutline(), OPEN_TIMEOUT);
     if (got.ok) outline = got.value;
   } catch {
     outline = null;
   }
   if (pdf !== doc || token !== tocLoading) return;
   let tree = [];
-  if (Array.isArray(outline) && outline.length)
-    tree = await outlineToTree(outline, doc, token);
-  if (pdf !== doc || token !== tocLoading) return;
+  if (Array.isArray(outline) && outline.length) tree = outlineToTree(outline);
   if (!tree.length && Array.isArray(book?.toc) && book.toc.length)
     tree = tocFromBook(book.toc);
   tocTree = tree;
   tocSeedExpanded();
+  // The map exists now, so the button appears now. Resolving where each row
+  // points is a native call per row — on a large outline that was tens of
+  // seconds of waiting before the reader could even see the button.
   updateTocButton();
+  if (tree.length && tocNodeCount(tree) <= 40) resolveTocAll(token);
 }
-async function outlineToTree(items, doc, token) {
-  let seen = 0;
-  const walk = async (list, level) => {
-    const nodes = [];
-    if (!Array.isArray(list) || level > 20) return nodes;
-    for (const raw of list) {
-      if (!raw || typeof raw.title !== "string") continue;
-      // Nothing in an outline may throw the drawer away: one broken
-      // destination costs that row, not the map.
-      try {
-        const title = tocTrim(raw.title);
-        if (!title) continue;
-        const node = {
-          id: `t${(tocSeq += 1)}`,
-          title,
-          page: null,
-          bold: !!raw.bold,
-          italic: !!raw.italic,
-          children: [],
-        };
-        let dest = raw.dest;
-        if (typeof dest === "string") dest = await doc.getDestination(dest);
-        if (pdf !== doc || token !== tocLoading) return nodes;
-        const ref = Array.isArray(dest) ? dest[0] : null;
-        if (typeof ref === "number") node.page = ref + 1;
-        else if (ref && typeof ref === "object")
-          node.page = (await doc.getPageIndex(ref)) + 1;
-        if (
-          node.page !== null &&
-          !(node.page >= 1 && node.page <= doc.numPages)
-        )
-          node.page = null;
-        if (Array.isArray(raw.items) && raw.items.length)
-          node.children = await walk(raw.items, level + 1);
-        // A part heading with no destination of its own is still part of the
-        // map; a leaf with neither a page nor children is nothing at all.
-        if (node.page === null && !node.children.length) continue;
-        nodes.push(node);
-        seen += 1;
-        if (seen % 30 === 0) await new Promise((r) => setTimeout(r, 0));
-      } catch {
-        /* skip this row */
-      }
+/** How many rows a map holds, for deciding whether to resolve it all at once. */
+function tocNodeCount(nodes) {
+  let total = 0;
+  tocWalk(nodes, () => {
+    total += 1;
+  });
+  return total;
+}
+/**
+ * The outline as a tree, read synchronously and without looking anything up.
+ *
+ * Every node keeps the raw destination it was written with; `page` stays null
+ * until `resolveTocNode()` asks the document where that destination is.
+ */
+function outlineToTree(items, level = 0) {
+  const nodes = [];
+  if (!Array.isArray(items) || level > 20) return nodes;
+  for (const raw of items) {
+    if (!raw || typeof raw.title !== "string") continue;
+    const title = tocTrim(raw.title);
+    if (!title) continue;
+    // Nothing in an outline may throw the drawer away: one broken destination
+    // costs that row, not the map. There are no awaits here to throw from.
+    const children = outlineToTree(raw.items || [], level + 1);
+    const dest = raw.dest ?? null;
+    // A part heading with no destination of its own is still part of the map;
+    // a leaf with neither a page nor children is nothing at all.
+    if (dest == null && !children.length) continue;
+    nodes.push({
+      id: `t${(tocSeq += 1)}`,
+      title,
+      page: null,
+      dest,
+      bold: !!raw.bold,
+      italic: !!raw.italic,
+      children,
+    });
+  }
+  return nodes;
+}
+/** Where one row points, asked of the document at most once. */
+async function resolveTocNode(node, doc = pdf, token = tocLoading) {
+  if (!node || !doc) return null;
+  if (node.page !== null) return node.page;
+  if (node.dest == null) return null;
+  try {
+    let dest = node.dest;
+    if (typeof dest === "string") dest = await doc.getDestination(dest);
+    if (pdf !== doc || token !== tocLoading) return null;
+    const ref = Array.isArray(dest) ? dest[0] : null;
+    let pageNo = null;
+    if (typeof ref === "number") pageNo = ref + 1;
+    else if (ref && typeof ref === "object")
+      pageNo = (await doc.getPageIndex(ref)) + 1;
+    if (pdf !== doc || token !== tocLoading) return null;
+    if (pageNo !== null && !(pageNo >= 1 && pageNo <= doc.numPages))
+      pageNo = null;
+    node.page = pageNo;
+  } catch {
+    node.page = null;
+  }
+  return node.page;
+}
+/** Show a resolved page number on the row that is already on screen. */
+function paintTocRowPage(node) {
+  const row = $(`#tocDrawer .toc-row[data-id="${node.id}"]`);
+  if (!row) return;
+  row.classList.toggle("is-heading", node.page === null);
+  row.dataset.page = node.page === null ? "" : String(node.page);
+  let pageEl = row.querySelector(".toc-page");
+  if (node.page === null) {
+    pageEl?.remove();
+    return;
+  }
+  if (!pageEl) {
+    pageEl = document.createElement("span");
+    pageEl.className = "toc-page";
+    row.append(pageEl);
+  }
+  pageEl.textContent = String(node.page);
+}
+/**
+ * Resolve the rows the reader can actually see, one at a time.
+ *
+ * The drawer paints the whole visible tree first and fills the numbers in
+ * behind it, so opening the map of a large book is instant and each row simply
+ * gains its page.
+ */
+function resolveTocVisible() {
+  const drawer = $("#tocDrawer");
+  if (!drawer || drawer.hidden) return;
+  const doc = pdf,
+    token = tocLoading;
+  const ids = new Set(
+    [...drawer.querySelectorAll(".toc-row[data-id]")].map(
+      (el) => el.dataset.id,
+    ),
+  );
+  const pending = [];
+  tocWalk(tocTree, (node) => {
+    if (ids.has(node.id) && node.page === null && node.dest != null)
+      pending.push(node);
+  });
+  if (!pending.length) return;
+  (async () => {
+    let seen = 0;
+    for (const node of pending) {
+      await resolveTocNode(node, doc, token);
+      if (pdf !== doc || token !== tocLoading) return;
+      paintTocRowPage(node);
+      seen += 1;
+      if (seen % 20 === 0) await new Promise((r) => setTimeout(r, 0));
     }
-    return nodes;
-  };
-  return walk(items, 0);
+    updateTocActive();
+  })().catch(() => {});
+}
+/** A small map is resolved in full, so the active chapter is right away. */
+function resolveTocAll(token) {
+  (async () => {
+    const doc = pdf;
+    let seen = 0;
+    const nodes = [];
+    tocWalk(tocTree, (node) => nodes.push(node));
+    for (const node of nodes) {
+      if (node.page === null && node.dest != null)
+        await resolveTocNode(node, doc, token);
+      if (pdf !== doc || token !== tocLoading) return;
+      seen += 1;
+      if (seen % 30 === 0) await new Promise((r) => setTimeout(r, 0));
+    }
+    updateTocButton();
+    paintToc();
+    updateTocActive();
+  })().catch(() => {});
 }
 /** The importer's contents, for books whose outline the file does not carry. */
 function tocFromBook(list) {
@@ -6823,6 +7207,15 @@ function wireToc() {
           if (n.id === id) node = n;
         });
         if (!node) return;
+        if (node.page === null && node.dest != null) {
+          // One destination, resolved the moment it is asked for.
+          const resolved = await resolveTocNode(node, pdf, tocLoading);
+          if (resolved) {
+            closeToc();
+            await go(resolved);
+            return;
+          }
+        }
         if (node.page === null) {
           if (tocExpanded.has(id)) tocExpanded.delete(id);
           else tocExpanded.add(id);
@@ -6855,6 +7248,8 @@ function showToc() {
   $("#drawerBackdrop").hidden = false;
   paintToc();
   refreshIcons();
+  // The map is on screen already; the page numbers fill in behind it.
+  resolveTocVisible();
 }
 function closeToc() {
   const drawer = $("#tocDrawer");
@@ -7125,6 +7520,7 @@ if (/[?&]debug=1\b/.test(location.search)) {
     openBook,
     showHome,
     go,
+    composite,
     heal: () => healStalledWorker(),
     probe: () => pdfAnswers(),
   };

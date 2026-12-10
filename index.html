@@ -15,7 +15,13 @@
     <link rel="icon" href="%BASE_URL%icon.svg" type="image/svg+xml" />
     <title>FlipVault Pro · Your reading sanctuary</title>
   </head>
-  <body>
+  <!-- The shelf is the first thing a cold start should show. The reader shell
+       is built the moment this module runs, and its blank page (1 / 12, 0%)
+       used to be on screen for the whole of init() on Android. Marking the
+       document as being at home before any script runs means the blank page is
+       never painted at all; showHome()/openBook() keep the class honest from
+       there on. -->
+  <body class="at-home">
     <div id="app"></div>
     <script type="module" src="/src/main.js"></script>
   </body>
